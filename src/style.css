@@ -415,6 +415,10 @@ html, body, #app {
 .tiptap s { text-decoration: line-through; color: #888; }
 
 /* ─── 任务状态标记 ─── */
+:root {
+  --status-done-fg: #6b7280;
+  --status-done-check: #9ca3af;
+}
 .status-mark {
   border-radius: 3px;
   padding: 1px 5px 1px 4px;
@@ -422,11 +426,12 @@ html, body, #app {
 }
 .status-ing  { background: #d4f0d4; border-left: 3px solid #38a169; }
 .status-todo { background: #fef3c7; border-left: 3px solid #d97706; }
-.status-done { background: #f0f0f0; border-left: 3px solid #9ca3af;
-               text-decoration: line-through; color: #6b7280; }
+.status-done { background: #f0f0f0; border-left: 3px solid var(--status-done-check);
+               text-decoration: line-through; color: var(--status-done-fg); }
 .status-ing::before  { content: "🟢 进行中  "; font-size: 0.88em; opacity: 0.75; }
 .status-todo::before { content: "🟡 待处理  "; font-size: 0.88em; opacity: 0.75; }
-.status-done::before { content: "✅ 已解决  "; font-size: 0.88em; opacity: 0.75; }
+.status-done::before { content: "✅ 已解决  "; font-size: 0.88em; opacity: 0.75;
+                       filter: grayscale(1); }
 
 /* ─── 气泡菜单 ─── */
 .bubble-menu {
@@ -453,6 +458,7 @@ html, body, #app {
   transition: background 0.1s;
 }
 .bubble-btn:hover  { background: rgba(255,255,255,0.15); }
+.bubble-done-icon { filter: grayscale(1); }
 .bubble-btn.active { background: rgba(255,255,255,0.22); }
 .bubble-btn.clear  { color: #aaa; font-size: 11px; }
 .bubble-sep { width: 1px; height: 14px; background: rgba(255,255,255,0.2); margin: 0 2px; }

@@ -592,7 +592,7 @@ onBeforeUnmount(() => { scrollEl?.removeEventListener('scroll', updateDragZones)
         :class="{ active: editor?.isActive('status', { type: 'done' }) }"
         @mousedown.prevent="applyStatus('done')"
         title="已解决"
-      >✅ 已解决</button>
+      ><span class="bubble-done-icon">✅</span> 已解决</button>
       <div class="bubble-sep"></div>
       <button
         class="bubble-btn clear"
