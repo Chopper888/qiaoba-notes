@@ -30,7 +30,7 @@ onMounted(async () => {
 </script>
 
 <template>
-  <div v-if="isDev && noteId" class="dev-banner">DEV</div>
+  <div v-if="isDev && noteId" class="dev-banner">DEV 2</div>
   <NoteWindow v-if="noteId" :note-id="noteId" />
   <ListView v-else-if="noteId === ''" />
   <UpdateDialog

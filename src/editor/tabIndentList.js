@@ -52,25 +52,83 @@ export function sinkListItemCrossList(itemType) {
   }
 }
 
-// 返回"空段落且夹在两个列表之间"时的段落范围，否则返回 null。
-function emptyParagraphBetweenLists(state) {
-  if (!state.selection.empty) return null
-  const { $from } = state.selection
-  const para = $from.parent
-  if (para.type.name !== 'paragraph' || para.content.size !== 0) return null
-  const paraPos = $from.before($from.depth)
-  const prev = state.doc.resolve(paraPos).nodeBefore
-  const next = state.doc.resolve(paraPos + para.nodeSize).nodeAfter
-  if (!isList(prev) || !isList(next)) return null
-  return { start: paraPos, end: paraPos + para.nodeSize }
+const isBlank = node => node?.type.name === 'paragraph' && node.content.size === 0
+const isEmptyItem = item => item?.type.name === 'listItem' && item.childCount === 1 && isBlank(item.firstChild)
+
+// 删除分隔行，不让默认的 joinBackward 把前一整组列表变为正文。
+function removeGap(state, dispatch, pos) {
+  const gap = state.doc.nodeAt(pos)
+  if (!isBlank(gap)) return false
+  const left = state.doc.resolve(pos).nodeBefore
+  const right = state.doc.resolve(pos + gap.nodeSize).nodeAfter
+  if (!isList(left) && !isList(right)) return false
+  if (dispatch) {
+    const tr = state.tr.delete(pos, pos + gap.nodeSize)
+    // 同类列表紧邻时合为一个列表，确保立即编辑与重开后的层级一致。
+    if (isList(left) && left.type === right?.type) tr.join(pos)
+    dispatch(tr.scrollIntoView())
+  }
+  return true
 }
 
-// 空段落夹在两个列表之间时，删除该空段落（合并列表），返回 true；否则返回 false。
 export function deleteEmptyParagraphBetweenLists(state, dispatch) {
-  const range = emptyParagraphBetweenLists(state)
-  if (!range) return false
-  if (dispatch) dispatch(state.tr.delete(range.start, range.end).scrollIntoView())
-  return true
+  const { empty, $from } = state.selection
+  if (!empty || !isBlank($from.parent)) return false
+  // 列表项的首段是编号本身，绝不能当作普通空段删除。
+  if ($from.node(-1).type.name === 'listItem' && $from.index(-1) === 0) return false
+  return removeGap(state, dispatch, $from.before())
+}
+
+function deleteListLine(state, dispatch, backward) {
+  const { empty, $from } = state.selection
+  if (!empty || $from.parent.type.name !== 'paragraph') return false
+  if (backward ? $from.parentOffset !== 0 : $from.parentOffset !== $from.parent.content.size) return false
+  if (deleteEmptyParagraphBetweenLists(state, dispatch)) return true
+  if ($from.depth < 3 || $from.node(-1).type.name !== 'listItem') return false
+
+  const item = $from.node(-1)
+  const list = $from.node(-2)
+  const index = $from.index(-2)
+  const first = $from.index(-1) === 0
+  const last = $from.index(-1) === item.childCount - 1
+  const itemPos = $from.before(-1)
+  const listPos = $from.before(-2)
+  if (first && isBlank($from.parent)) {
+    // 空标题下还挂着内容时，禁止默认退格把整组子项提升到外层。
+    if (!isEmptyItem(item)) return true
+    const only = list.childCount === 1
+    const start = only ? listPos : itemPos
+    const size = only ? list.nodeSize : item.nodeSize
+    if (dispatch) {
+      const tr = state.tr.delete(start, start + size)
+      // 光标保持在同级下一项的开头，末项被删除时退到上一项末尾。
+      if (!only) {
+        const next = index < list.childCount - 1
+        const prev = next ? null : list.child(index - 1)
+        const pos = next ? start + 2 : start - prev.nodeSize + 2 + prev.firstChild.content.size
+        tr.setSelection(TextSelection.create(tr.doc, pos))
+      }
+      dispatch(tr.scrollIntoView())
+    }
+    return true
+  }
+
+  // 在下一行行首退格或上一行行尾 Delete，也只移除相邻的空项。
+  if (backward ? !first : !last) return false
+  const neighbor = list.maybeChild(index + (backward ? -1 : 1))
+  if (neighbor) {
+    if (!isEmptyItem(neighbor)) return false
+    const start = backward ? itemPos - neighbor.nodeSize : itemPos + item.nodeSize
+    if (dispatch) dispatch(state.tr.delete(start, start + neighbor.nodeSize).scrollIntoView())
+    return true
+  }
+
+  const edge = backward ? listPos : listPos + list.nodeSize
+  const sibling = backward ? state.doc.resolve(edge).nodeBefore : state.doc.resolve(edge).nodeAfter
+  if (!isBlank(sibling)) return false
+  // 第一段即使为空也承载父级编号，不能从子项跨级删除。
+  if (backward && $from.node(-3).type.name === 'listItem' && $from.index(-3) === 1) return true
+  return removeGap(state, dispatch, backward ? edge - sibling.nodeSize : edge)
 }
 
 export const TabIndentList = Extension.create({
@@ -82,8 +140,8 @@ export const TabIndentList = Extension.create({
     return {
       Tab: () => sink(this.editor.state, this.editor.view.dispatch),
       'Shift-Tab': () => liftListItem(this.editor.schema.nodes.listItem)(this.editor.state, this.editor.view.dispatch),
-      Backspace: () => deleteEmptyParagraphBetweenLists(this.editor.state, this.editor.view.dispatch),
-      Delete: () => deleteEmptyParagraphBetweenLists(this.editor.state, this.editor.view.dispatch),
+      Backspace: () => deleteListLine(this.editor.state, this.editor.view.dispatch, true),
+      Delete: () => deleteListLine(this.editor.state, this.editor.view.dispatch, false),
     }
   },
 })

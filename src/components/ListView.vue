@@ -215,7 +215,7 @@ onBeforeUnmount(() => {
 <template>
   <div class="list-view">
     <div class="list-header">
-      <span class="list-title">乔巴便笺 <small v-if="isDev" style="color:#ad3e13">DEV · 独立资料</small></span>
+      <span class="list-title">乔巴便笺 <small v-if="isDev" style="color:#ad3e13">DEV 2 · 独立资料</small></span>
       <button class="btn-new" @click="newNote">+ 新建</button>
     </div>
 

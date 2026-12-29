@@ -104,11 +104,11 @@ describe('deleteEmptyParagraphBetweenLists（删空行）', () => {
     editor.commands.setTextSelection(emptyP.pos + 1)
     const ok = deleteEmptyParagraphBetweenLists(editor.state, editor.view.dispatch)
     expect(ok).toBe(true)
-    // 空段落被删除，两个列表相邻，编号仍为 [1, 2]
+    // 取消分隔后合成同一个列表，原有项按原顺序保留。
     const json = editor.getJSON().content
     expect(json[0].type).toBe('orderedList')
-    expect(json[1].type).toBe('orderedList')
-    expect(olStarts(editor)).toEqual([1, 2])
+    expect(json[0].content.map(n => n.content[0].content[0].text)).toEqual(['A', 'B'])
+    expect(olStarts(editor)).toEqual([1])
     editor.destroy()
   })
 

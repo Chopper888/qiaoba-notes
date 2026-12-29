@@ -2,9 +2,9 @@ import { Extension } from '@tiptap/core'
 import { Plugin } from '@tiptap/pm/state'
 
 // ── 有序列表全量重算编号 ──────────────────────────────────────────────────────
-// 规则（对齐飞书行为）：
-//   - 同层级的 <ol> 编号全程延续，中间夹着 <ul>/<p>/图片等不重置计数
-//   - 只有 heading（H1/H2/H3）才重置同层级计数器
+// 按当前层级分别计数：
+//   - 非空正文、无序列表和图片不打断编号
+//   - 空段落和 H1/H2/H3 重置本层编号，不改变外层列表
 //   - 文档任何结构变化后（增删改/撤销/粘贴）立即全量重推，不做局部修补
 //   - 递归处理嵌套层级：每个 <li> 内部独立维护自己的计数上下文
 export const ContinuousOrderedList = Extension.create({
@@ -45,11 +45,11 @@ export const ContinuousOrderedList = Extension.create({
                   processLevel(li, nodePos + 1 + liOffset + 1)
                 })
 
-              } else if (hType && node.type === hType) {
-                prevOlEnd = -1  // 标题隔断：新 section 的编号从 1 重新开始
+              } else if (node.type === hType || (node.type === schema.nodes.paragraph && node.content.size === 0)) {
+                prevOlEnd = -1
 
               } else if (blType && node.type === blType) {
-                // 无序列表：不重置 prevOlEnd（飞书规则：跳过不参与计数）
+                // 无序列表不参与本层计数
                 // 但要递归进去，处理 <li> 内可能存在的嵌套有序列表
                 node.forEach((li, liOffset) => {
                   processLevel(li, nodePos + 1 + liOffset + 1)

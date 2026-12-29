@@ -80,7 +80,7 @@ struct NoteListItem {
 fn notes_dir() -> PathBuf {
     #[cfg(debug_assertions)]
     return dirs::data_local_dir().expect("需要本地应用数据目录")
-        .join("QiaobaNotes-DEV").join("StickyNotesData");
+        .join("QiaobaNotes-DEV2").join("StickyNotesData");
 
     #[cfg(not(debug_assertions))]
     dirs::home_dir()
@@ -474,7 +474,7 @@ async fn open_note_window(app: AppHandle, id: String) -> Result<(), String> {
     let (meta, _) = read_existing(&note_path(&id))?;
 
     WebviewWindowBuilder::new(&app, &label, WebviewUrl::App("/".into()))
-        .title(if cfg!(debug_assertions) { "乔巴便笺 DEV · 编辑" } else { "便签" })
+        .title(if cfg!(debug_assertions) { "乔巴便笺 DEV 2 · 编辑" } else { "便签" })
         .inner_size(meta.width.max(200.0), meta.height.max(150.0))
         .position(meta.x, meta.y)
         .decorations(false)
@@ -545,7 +545,7 @@ mod tests {
     #[test]
     #[cfg(debug_assertions)]
     fn dev_is_isolated() {
-        assert!(notes_dir().ends_with("QiaobaNotes-DEV/StickyNotesData"));
+        assert!(notes_dir().ends_with("QiaobaNotes-DEV2/StickyNotesData"));
         assert_ne!(notes_dir(), dirs::home_dir().unwrap().join("StickyNotesData"));
     }
 
