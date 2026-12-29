@@ -428,6 +428,8 @@ html, body, #app {
 .status-todo { background: #fef3c7; border-left: 3px solid #d97706; }
 .status-done { background: #f0f0f0; border-left: 3px solid var(--status-done-check);
                text-decoration: line-through; color: var(--status-done-fg); }
+.status-remark { background: #FFF4E6; border-left: 3px solid #E9A35B; }
+.status-remark::before { content: "💬 备注  "; font-size: 0.88em; opacity: 0.75; }
 .status-ing::before  { content: "🟢 进行中  "; font-size: 0.88em; opacity: 0.75; }
 .status-todo::before { content: "🟡 待处理  "; font-size: 0.88em; opacity: 0.75; }
 .status-done::before { content: "✅ 已解决  "; font-size: 0.88em; opacity: 0.75;
@@ -435,6 +437,12 @@ html, body, #app {
 
 /* ─── 气泡菜单 ─── */
 .bubble-menu {
+  width: max-content;
+  max-width: 100%;
+  max-height: 100%;
+  box-sizing: border-box;
+  overflow: auto;
+  flex-wrap: wrap;
   position: absolute;
   z-index: 100;
   display: flex;
@@ -559,6 +567,9 @@ html, body, #app {
 
 /* ─── 未完成事项总览 ─── */
 .todo-overview {
+  max-height: min(40%, 220px);
+  overflow-y: auto;
+  user-select: none;
   padding: 3px 8px 4px;
   border-bottom: 1px solid rgba(0,0,0,0.07);
   background: #fffdf5;
@@ -610,6 +621,13 @@ html, body, #app {
 .todo-item:hover { background: rgba(0,0,0,0.05); }
 .todo-item-icon { font-size: 10px; flex-shrink: 0; }
 .todo-item-text { color: #555; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.remark-count { color: #888; font-size: 11px; flex-shrink: 0; }
+.resolved .todo-item-text { color: var(--status-done-fg); text-decoration: line-through; }
+.resolved .todo-item-icon { filter: grayscale(1); }
+.child-remark { margin-left: 16px; border-left: 2px solid #E9A35B; }
+.child-remark .todo-item-text { color: #885a32; }
+.todo-overview .insert-before { box-shadow: inset 0 2px #2563eb; }
+.todo-overview .insert-after { box-shadow: inset 0 -2px #2563eb; }
 .todo-empty { padding: 3px 4px; color: #aaa; font-size: 11px; }
 
 @keyframes todo-flash {

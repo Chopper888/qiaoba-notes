@@ -183,6 +183,25 @@ fn display_line(line: &str) -> String {
     text
 }
 
+fn fallback_title(body: &str) -> String {
+    let first = body.lines().next().unwrap_or_default().trim_start_matches('#');
+    let title = display_line(first).trim().to_string();
+    if title.is_empty() { "无标题".to_string() } else { title }
+}
+
+fn note_preview(body: &str) -> String {
+    body
+        .lines()
+        .map(|l| display_line(l.trim_start_matches(['#', '-', '*', ' '])))
+        .filter(|l| !l.is_empty())
+        .take(3)
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(100)
+        .collect()
+}
+
 fn strip_html(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
@@ -322,27 +341,12 @@ fn list_notes(references_for: Option<String>) -> Vec<NoteListItem> {
                 }
             };
             let (meta, body) = parse_file(&raw);
-            let title = if !meta.title.is_empty() {
-                meta.title.clone()
+            let title = if meta.title.is_empty() {
+                fallback_title(&body)
             } else {
-                body.lines()
-                    .next()
-                    .unwrap_or("无标题")
-                    .trim_start_matches('#')
-                    .trim()
-                    .to_string()
+                meta.title.clone()
             };
-            let title = if title.is_empty() { "无标题".to_string() } else { title };
-            let preview: String = body
-                .lines()
-                .map(|l| display_line(l.trim_start_matches(['#', '-', '*', ' '])))
-                .filter(|l| !l.is_empty())
-                .take(3)
-                .collect::<Vec<_>>()
-                .join(" ")
-                .chars()
-                .take(100)
-                .collect();
+            let preview = note_preview(&body);
             let pin_time = pins.get(&id).cloned().unwrap_or_default();
             let is_pinned = !pin_time.is_empty();
             Some(NoteListItem {
@@ -656,6 +660,19 @@ mod tests {
         assert!(!meta.floating);
         assert_eq!(meta.title, "");
         assert_eq!(body, raw);
+    }
+
+    #[test]
+    fn preview_cleans_remark() {
+        let body = r#"- <span data-status="remark"><u>补充</u></span>
+# 下一行"#;
+        assert_eq!(note_preview(body), "补充 下一行");
+    }
+
+    #[test]
+    fn fallback_title_cleans_remark() {
+        assert_eq!(fallback_title(r#"# <span data-status="remark">看[甲](qbnote:01)</span>"#), "看甲");
+        assert_eq!(fallback_title(r#"<span data-status="remark"></span>"#), "无标题");
     }
 
     #[test]

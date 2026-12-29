@@ -1,41 +1,23 @@
 <script setup>
-import { onMounted, onBeforeUnmount, nextTick, ref } from 'vue'
+import { onMounted, onBeforeUnmount, nextTick, ref, shallowRef, triggerRef } from 'vue'
 import { useEditor, EditorContent } from '@tiptap/vue-3'
-import StarterKit from '@tiptap/starter-kit'
-import Underline from '@tiptap/extension-underline'
-import Image from '@tiptap/extension-image'
-import Link from '@tiptap/extension-link'
 import Placeholder from '@tiptap/extension-placeholder'
-import { Mark, mergeAttributes, Extension } from '@tiptap/core'
+import { Extension } from '@tiptap/core'
 import { TextSelection, AllSelection } from '@tiptap/pm/state'
+import { editorExtensions } from '../editor/editorExtensions'
 import { fromMarkdown, toMarkdown } from '../editor/markdown.js'
 import { openUrl } from '@tauri-apps/plugin-opener'
-import { ContinuousOrderedList } from '../editor/continuousOrderedList.js'
-import { TabIndentList } from '../editor/tabIndentList.js'
 
+import { createOverviewSession } from '../editor/todoOverview'
+import { allH1Sections, reorderSections } from '../editor/sectionReorder'
+import { dropSlot, startDrag } from '../editor/overviewDrag'
+import { bubblePosition } from '../editor/bubblePosition'
 import NotePicker from './NotePicker.vue'
 import { useNoteLinks } from '../editor/useNoteLinks'
 const props = defineProps({ initialContent: String, noteId: String, saveSource: Function })
 const { extension, notes, backlinks, expanded, ready, busy, dialog, menu, message, error: linkError,
   open: openNote, showPicker, handleTextInput, checkInput, cancel, choose, unlink } = useNoteLinks(props, () => editor.value)
 const emit = defineEmits(['change'])
-
-// ── 自定义 Mark：任务状态标记 ────────────────────────────────────────────────
-const StatusMark = Mark.create({
-  name: 'status',
-  addAttributes() {
-    return {
-      type: { default: null, parseHTML: el => el.getAttribute('data-status') },
-    }
-  },
-  parseHTML() {
-    return [{ tag: 'span[data-status]' }]
-  },
-  renderHTML({ mark, HTMLAttributes }) {
-    const type = mark.attrs.type
-    return ['span', mergeAttributes({ 'data-status': type, class: `status-mark status-${type}` }), 0]
-  },
-})
 
 // ── Ctrl+A 渐进式全选（仿飞书） ──────────────────────────────────────────────
 // 第一次：选中光标所在块（当前行/列表项的文字范围）
@@ -67,260 +49,172 @@ const ProgressiveSelectAll = Extension.create({
   },
 })
 
-// ── H1 模块化拖拽排序 ────────────────────────────────────────────────────────
-let currentPre = ''
-let currentH1s = []
-let dragFromIdx = -1
-let scrollEl = null
-const dragZones      = ref([])   // 每个 H1 左侧手柄的位置
-const insertLines    = ref([])   // N+1 条插入指示线（top + active 标志）
-const sectionFade    = ref(null) // 拖动中源区域半透明遮罩 { top, height }
-const hoveredZoneIdx = ref(-1)   // 当前鼠标悬停的 H1 索引，用于显示手柄
+// 总览的节点对象只供当前窗口使用，不交给 Vue 深度代理。
+const session = createOverviewSession()
+const overview = shallowRef(null)
+const expandedSections = ref(new Set())
+const icons = { ing: '🟢', todo: '🟡', done: '✅', remark: '💬' }
+const insertion = ref(null)
+let cancelDrag
+let scrollEl
+let resizeObserver
 
-// ── 未完成事项总览 ────────────────────────────────────────────────────────────
-const todoSections     = ref([])        // [{ title, items: [{ type, text, node }] }]
-const hasH1InDoc       = ref(false)     // 当前文档是否含有 H1
-const expandedSections = ref(new Set()) // 已展开的 H1 标题集合
-
-function updateTodoOverview() {
-  if (!editor.value) { todoSections.value = []; hasH1InDoc.value = false; return }
-  const children = Array.from(editor.value.view.dom.childNodes).filter(n => n.nodeType === 1)
-
-  const hasH1 = children.some(c => c.tagName === 'H1')
-  const all = []
-  // 第一个标题之前的内容归入隐式分组"未分组"
-  let cur = { title: '未分组', items: [] }
-  for (const child of children) {
-    if (child.tagName === 'H1') {
-      all.push(cur)
-      cur = { title: child.textContent.trim(), items: [] }
-    } else {
-      child.querySelectorAll('span[data-status="ing"], span[data-status="todo"]')
-        .forEach(span => cur.items.push({
-          type: span.getAttribute('data-status'),
-          text: span.textContent,
-          node: span,
-        }))
-    }
-  }
-  all.push(cur)
-
-  hasH1InDoc.value = hasH1
-  todoSections.value = all.filter(s => s.items.length > 0)
-}
-
-function toggleSection(title) {
-  const s = new Set(expandedSections.value)
-  s.has(title) ? s.delete(title) : s.add(title)
-  expandedSections.value = s
+function toggleSection(id) {
+  const open = expandedSections.value
+  if (open.has(id)) open.delete(id)
+  else open.add(id)
+  nextTick(updateDragZones)
 }
 
 function jumpToItem(item) {
-  const node = item.node
-  if (!node) return
-  const editorContent = editorWrapRef.value?.querySelector('.editor-content')
-  if (editorContent) {
-    const nodeRect = node.getBoundingClientRect()
-    const contRect = editorContent.getBoundingClientRect()
-    editorContent.scrollTo({
-      top: editorContent.scrollTop + nodeRect.top - contRect.top - contRect.height / 2 + nodeRect.height / 2,
-      behavior: 'smooth',
-    })
+  const view = editor.value?.view
+  if (!view || overview.value.doc !== view.state.doc || !scrollEl) return
+  const spans = new Set()
+  view.state.doc.nodesBetween(item.from, item.to, (node, pos) => {
+    if (!node.isInline) return
+    const dom = view.nodeDOM(pos)
+    const span = (dom?.nodeType === 1 ? dom : dom?.parentElement)?.closest('[data-status]')
+    if (span) spans.add(span)
+  })
+  const first = spans.values().next().value
+  if (!first) return
+  const rect = first.getBoundingClientRect()
+  const container = scrollEl.getBoundingClientRect()
+  scrollEl.scrollTo({
+    top: scrollEl.scrollTop + rect.top - container.top - (container.height - rect.height) / 2,
+    behavior: 'smooth',
+  })
+  for (const span of spans) {
+    span.classList.add('todo-jump-highlight')
+    setTimeout(() => span.classList.remove('todo-jump-highlight'), 1200)
   }
-  node.classList.add('todo-jump-highlight')
-  setTimeout(() => node.classList.remove('todo-jump-highlight'), 1200)
 }
 
-// H1 hover 监听器：鼠标进入 H1 时显示对应手柄
+function dragOverview(e, section, item) {
+  if (!item && section.implicit) return
+  const model = overview.value
+  const panel = e.currentTarget.closest('.todo-overview')
+  const container = item ? e.currentTarget.closest('.todo-items') : panel
+  const rows = Array.from(container.querySelectorAll(item ? '.todo-row' : '.todo-section.movable'))
+  const source = e.currentTarget.parentElement
+  const from = rows.indexOf(source)
+  let slot = -1
+  cancelDrag?.()
+  cancelDrag = startDrag(e, {
+    preview({ clientX, clientY }) {
+      const bounds = container.getBoundingClientRect()
+      const clip = panel.getBoundingClientRect()
+      const rects = rows.map(row => row.getBoundingClientRect())
+      slot = dropSlot(rects, {
+        top: Math.max(bounds.top, clip.top, item ? bounds.top : rects[0].top),
+        bottom: Math.min(bounds.bottom, clip.bottom),
+        left: bounds.left, right: bounds.right,
+      }, clientX, clientY)
+      insertion.value = slot < 0 || slot === from || slot === from + 1 ? null : {
+        id: rows[Math.min(slot, rows.length - 1)].dataset.id,
+        after: slot === rows.length,
+      }
+    },
+    finish() {
+      if (!insertion.value || overview.value !== model) return
+      if (item) {
+        if (session.moveItem(section, item.id, slot)) triggerRef(overview)
+      } else {
+        reorderSections(editor.value, model, section.id, slot)
+      }
+    },
+    reset() { insertion.value = null; cancelDrag = null },
+  })
+}
+
+function lineClass(id) {
+  if (insertion.value?.id === String(id)) return insertion.value.after ? 'insert-after' : 'insert-before'
+}
+
+// 正文手柄允许拖动全部 H1（含无待办章节）；总览拖动仅操作可见章节并固定隐藏槽位。
+const dragZones = ref([])
+const hoveredZoneIdx = ref(-1)
+const sectionFade = ref(null)
+const insertTop = ref(null)
 let h1HoverCleanups = []
-function bindH1HoverListeners() {
+function updateDragZones() {
+  if (!overview.value || !scrollEl || !editorWrapRef.value) return
+  const wrap = editorWrapRef.value.getBoundingClientRect()
+  const clip = scrollEl.getBoundingClientRect()
+  const zones = []
   h1HoverCleanups.forEach(fn => fn())
   h1HoverCleanups = []
-  if (!editor.value) return
-  const h1s = Array.from(editor.value.view.dom.querySelectorAll('h1'))
-  h1s.forEach((h1, i) => {
+  allH1Sections(overview.value.sections).forEach((section, i) => {
+    const h1 = editor.value.view.nodeDOM(section.from)
+    if (!h1) return
+    const r = h1.getBoundingClientRect()
+    if (r.top < clip.top || r.top >= clip.bottom) return
+    zones.push({ id: section.id, index: i, top: r.top - wrap.top + 'px',
+      left: r.left - wrap.left - 22 + 'px', height: Math.min(r.bottom, clip.bottom) - r.top + 'px' })
     const enter = () => { hoveredZoneIdx.value = i }
-    const leave = () => { if (hoveredZoneIdx.value === i) hoveredZoneIdx.value = -1 }
+    const leave = () => { hoveredZoneIdx.value = -1 }
     h1.addEventListener('mouseenter', enter)
     h1.addEventListener('mouseleave', leave)
-    h1HoverCleanups.push(() => { h1.removeEventListener('mouseenter', enter); h1.removeEventListener('mouseleave', leave) })
+    h1HoverCleanups.push(() => {
+      h1.removeEventListener('mouseenter', enter)
+      h1.removeEventListener('mouseleave', leave)
+    })
   })
+  dragZones.value = zones
 }
 
-function extractSections(md) {
-  const idx = md.search(/^# /m)
-  if (idx === -1) return { pre: md, sections: [] }
-  const pre = md.slice(0, idx)
-  const parts = md.slice(idx).split(/(?=^# )/m).filter(s => s.trim())
-  return { pre, sections: parts }
-}
-
-function joinSections(pre, sections) {
-  if (!sections.length) return pre
-  return pre + sections.map(s => s.replace(/\n*$/, '\n')).join('\n')
-}
-
-async function doReorder(pre, sections) {
-  currentPre = pre
-  currentH1s = sections
-  const md = joinSections(pre, sections)
-  editor.value.commands.setContent(fromMarkdown(md), { emitUpdate: true })
-  await nextTick()
-  updateDragZones()
-}
-
-function updateDragZones() {
-  if (dragFromIdx >= 0) return
-  if (!editor.value || !editorWrapRef.value) return
-  const wrapRect   = editorWrapRef.value.getBoundingClientRect()
-  const editorDom  = editor.value.view.dom
-  const h1s        = Array.from(editorDom.querySelectorAll('h1'))
-
-  dragZones.value = h1s.map(h1 => {
-    const r = h1.getBoundingClientRect()
-    return {
-      top:    (r.top  - wrapRect.top)  + 'px',
-      left:   (r.left - wrapRect.left - 22) + 'px',
-      height: r.height + 'px',
-    }
-  })
-
-  // 用 scrollEl（.editor-content）的可视底边，而非 ProseMirror DOM 实际底边
-  // editorDom.getBoundingClientRect().bottom 在内容超出可视区时会超过 overlay 高度，被 editor-wrap 的 overflow:hidden 裁掉
-  const contentBottom = scrollEl ? scrollEl.getBoundingClientRect().bottom : editorDom.getBoundingClientRect().bottom
-  insertLines.value = [
-    ...h1s.map(h1 => ({
-      top: (h1.getBoundingClientRect().top - wrapRect.top) + 'px',
-      active: false,
-    })),
-    { top: (contentBottom - wrapRect.top) + 'px', active: false },
-  ]
-
-  bindH1HoverListeners()
-}
-
-function startSectionDrag(e, fromIdx) {
-  if (dragFromIdx >= 0 || !editor.value || !editorWrapRef.value) return
-  dragFromIdx = fromIdx
-
-  const editorDom = editor.value.view.dom
-  const wrapRect  = editorWrapRef.value.getBoundingClientRect()
-  const h1s       = Array.from(editorDom.querySelectorAll('h1'))
-  const fromH1    = h1s[fromIdx]
-  if (!fromH1) { dragFromIdx = -1; return }
-
-  // ① 拖动开始时从 DOM 新鲜计算所有插入线 Y 坐标（纯数字），
-  //    同步写入 insertLines.value，确保显示与计算完全一致，消除竞态
-  //    底部用 scrollEl 可视底边，而非 editorDom 实际底边（后者超出 overlay 会被裁掉）
-  const editorRect = editorDom.getBoundingClientRect()
-  const contentBottom = scrollEl ? scrollEl.getBoundingClientRect().bottom : editorRect.bottom
-  const lineYs = [
-    ...h1s.map(h1 => h1.getBoundingClientRect().top - wrapRect.top),
-    contentBottom - wrapRect.top,
-  ]
-  insertLines.value = lineYs.map(y => ({ top: y + 'px', active: false }))
-
-  // 胶囊：跟随鼠标的标题气泡
+function startSectionDrag(e, from) {
+  const model = overview.value
+  const sections = allH1Sections(model.sections)
+  const section = sections[from]
+  if (!section) return
   const capsule = document.createElement('div')
   capsule.className = 'drag-capsule'
-  capsule.textContent = fromH1.textContent || ''
-  capsule.style.left = (e.clientX + 14) + 'px'
-  capsule.style.top  = (e.clientY - 14) + 'px'
-  document.body.appendChild(capsule)
-
-  // 源区域半透明遮罩（从 H1 顶到下一个 H1 顶 / 编辑区底）
-  const fromRect      = fromH1.getBoundingClientRect()
-  const nextH1        = h1s[fromIdx + 1]
-  const sectionBottom = nextH1
-    ? nextH1.getBoundingClientRect().top
-    : editorRect.bottom
-  sectionFade.value = {
-    top:    (fromRect.top    - wrapRect.top) + 'px',
-    height: (sectionBottom   - fromRect.top) + 'px',
-  }
-
-  // 拖动期间禁止手柄拦截事件
-  const zoneEls = editorWrapRef.value.querySelectorAll('.drag-zone')
-  zoneEls.forEach(z => { z.style.pointerEvents = 'none' })
-
-  let activeLineIdx = -1
-
-  const onMove = mv => {
-    capsule.style.left = (mv.clientX + 14) + 'px'
-    capsule.style.top  = (mv.clientY - 14) + 'px'
-
-    // ② 用快照 lineYs（纯数字）计算最近插入点，不再读 insertLines.value
-    const relY = mv.clientY - wrapRect.top
-    let bestIdx = -1, bestDist = Infinity
-    lineYs.forEach((lineTop, i) => {
-      // 跳过当前位置（fromIdx 前后各一条线是无效落点）
-      if (i === fromIdx || i === fromIdx + 1) return
-      const dist = Math.abs(relY - lineTop)
-      if (dist < bestDist) { bestDist = dist; bestIdx = i }
-    })
-    // ③ 只在 activeLineIdx 变化时才更新响应式数组，减少不必要渲染
-    if (activeLineIdx !== bestIdx) {
-      activeLineIdx = bestIdx
-      insertLines.value = insertLines.value.map((l, i) => ({ ...l, active: i === activeLineIdx }))
-    }
-  }
-
-  const onUp = async () => {
-    document.removeEventListener('mousemove', onMove)
-    document.removeEventListener('mouseup', onUp)
-    document.body.style.cursor = ''
-    capsule.remove()
-    zoneEls.forEach(z => { z.style.pointerEvents = '' })
-    sectionFade.value = null
-
-    const toIdx = activeLineIdx
-    dragFromIdx = -1
-    insertLines.value = insertLines.value.map(l => ({ ...l, active: false }))
-
-    if (toIdx < 0 || toIdx === fromIdx || toIdx === fromIdx + 1) {
-      updateDragZones()
-      return
-    }
-
-    const sections   = [...currentH1s]
-    const [moved]    = sections.splice(fromIdx, 1)
-    // toIdx > fromIdx 时删除操作使后续下标 -1，需补偿
-    const insertAt   = toIdx > fromIdx ? toIdx - 1 : toIdx
-    sections.splice(insertAt, 0, moved)
-    await doReorder(currentPre, sections)
-  }
-
-  document.body.style.cursor = 'grabbing'
-  document.addEventListener('mousemove', onMove)
-  document.addEventListener('mouseup', onUp)
+  capsule.textContent = section.title
+  let slot = -1
+  cancelDrag?.()
+  cancelDrag = startDrag(e, {
+    preview({ clientX, clientY }) {
+      const bounds = scrollEl.getBoundingClientRect()
+      const top = editorWrapRef.value.getBoundingClientRect().top
+      const rect = s => editor.value.view.nodeDOM(s.from).getBoundingClientRect()
+      const rows = sections.map(rect)
+      const next = model.sections[model.sections.indexOf(section) + 1]
+      const y = Math.max(bounds.top, rows[from].top)
+      const bottom = next ? Math.min(rect(next).top, bounds.bottom) : bounds.bottom
+      sectionFade.value = { top: y - top + 'px', height: Math.max(0, bottom - y) + 'px' }
+      if (!capsule.isConnected) document.body.appendChild(capsule)
+      capsule.style.left = clientX + 14 + 'px'
+      capsule.style.top = clientY - 14 + 'px'
+      slot = dropSlot(rows, bounds, clientX, clientY)
+      insertTop.value = slot < 0 || slot === from || slot === from + 1 ? null
+        : Math.min(bounds.bottom, rows[slot]?.top ?? bounds.bottom) - top + 'px'
+    },
+    finish() {
+      if (insertTop.value) reorderSections(editor.value, model, section.id, slot, false)
+    },
+    reset() {
+      capsule.remove()
+      sectionFade.value = insertTop.value = null
+      cancelDrag = null
+    },
+  })
 }
 
-// ── 气泡菜单状态 ─────────────────────────────────────────────────────────────
 const bubbleVisible = ref(false)
 const bubbleStyle = ref({})
+const bubbleRef = ref(null)
 const editorWrapRef = ref(null)
 
-const BUBBLE_W = 240 // 气泡菜单估算宽度，用于边界钳制
-
 function updateBubble(ed) {
-  const { empty, from, to } = ed.state.selection
-  if (empty) { bubbleVisible.value = false; return }
-  const view = ed.view
-  const startCoords = view.coordsAtPos(from)
-  const endCoords = view.coordsAtPos(to)
-  const wrap = editorWrapRef.value
-  if (!wrap) { bubbleVisible.value = false; return }
-  const rect = wrap.getBoundingClientRect()
-  const rawMid = (startCoords.left + endCoords.left) / 2 - rect.left
-  // 保证菜单不超出左右边界
-  const clampedLeft = Math.max(BUBBLE_W / 2, Math.min(rawMid, rect.width - BUBBLE_W / 2))
-  const topY = startCoords.top - rect.top - 46
-  bubbleStyle.value = {
-    top: `${topY}px`,
-    left: `${clampedLeft}px`,
-    transform: 'translateX(-50%)',
-  }
-  bubbleVisible.value = true
+  bubbleVisible.value = !ed.state.selection.empty
+  if (!bubbleVisible.value) return
+  nextTick(() => {
+    if (!bubbleVisible.value || !bubbleRef.value || ed.isDestroyed) return
+    const { from, to } = ed.state.selection
+    bubbleStyle.value = bubblePosition(editorWrapRef.value.getBoundingClientRect(),
+      bubbleRef.value.getBoundingClientRect(), ed.view.coordsAtPos(from), ed.view.coordsAtPos(to))
+  })
 }
 
 // ── 图片插入（工具栏/拖拽/粘贴共用，插入前自动压缩） ─────────────────────────
@@ -447,15 +341,9 @@ function handlePaste(view, event) {
 // ── 编辑器 ───────────────────────────────────────────────────────────────────
 const editor = useEditor({
   extensions: [
-    StarterKit.configure({ link: false, underline: false, heading: { levels: [1, 2, 3] } }),
-    Underline,
-    Image.configure({ inline: false }),
-    Link.configure({ openOnClick: false }),
+    ...editorExtensions(),
     Placeholder.configure({ placeholder: '开始记录...\n\n# 标题   - 列表   1. 有序列表' }),
     extension,
-    StatusMark,
-    TabIndentList,
-    ContinuousOrderedList,
     ProgressiveSelectAll,
   ],
   content: '',
@@ -469,13 +357,15 @@ const editor = useEditor({
     handleDrop,
     handlePaste,
   },
+  onTransaction({ editor, transaction, appendedTransactions }) {
+    const transactions = [transaction, ...appendedTransactions]
+    if (!transactions.some(tr => tr.docChanged)) return
+    cancelDrag?.()
+    overview.value = session.read(editor.state.doc, transactions)
+    nextTick(updateDragZones)
+  },
   onUpdate({ editor }) {
-    const md = toMarkdown(editor.getHTML())
-    const { pre, sections } = extractSections(md)
-    currentPre = pre
-    currentH1s = sections
-    emit('change', md)
-    nextTick(() => { updateDragZones(); updateTodoOverview() })
+    emit('change', toMarkdown(editor.getHTML()))
   },
   onSelectionUpdate({ editor }) {
     updateBubble(editor)
@@ -493,15 +383,16 @@ onMounted(async () => {
   await nextTick()
   if (!editor.value) return
   const initMd = props.initialContent || ''
-  const { pre, sections } = extractSections(initMd)
-  currentPre = pre
-  currentH1s = sections
   editor.value.chain().setContent(fromMarkdown(initMd), { emitUpdate: false })
     .setMeta('addToHistory', false).run()
   await nextTick()
-  updateDragZones()
-  updateTodoOverview()
   scrollEl = editorWrapRef.value?.querySelector('.editor-content')
+  updateDragZones()
+  resizeObserver = new ResizeObserver(() => {
+    updateDragZones()
+    if (bubbleVisible.value) updateBubble(editor.value)
+  })
+  resizeObserver.observe(scrollEl)
   scrollEl?.addEventListener('scroll', updateDragZones)
 })
 
@@ -550,7 +441,13 @@ function insertImage() {
   input.click()
 }
 
-onBeforeUnmount(() => { scrollEl?.removeEventListener('scroll', updateDragZones); h1HoverCleanups.forEach(fn => fn()); editor.value?.destroy() })
+onBeforeUnmount(() => {
+  cancelDrag?.()
+  resizeObserver?.disconnect()
+  scrollEl?.removeEventListener('scroll', updateDragZones)
+  h1HoverCleanups.forEach(fn => fn())
+  editor.value?.destroy()
+})
 </script>
 
 <template>
@@ -558,6 +455,7 @@ onBeforeUnmount(() => { scrollEl?.removeEventListener('scroll', updateDragZones)
     <!-- 气泡菜单：选中文字后浮现 -->
     <div
       v-show="bubbleVisible"
+      ref="bubbleRef"
       class="bubble-menu"
       :style="bubbleStyle"
     >
@@ -579,6 +477,12 @@ onBeforeUnmount(() => { scrollEl?.removeEventListener('scroll', updateDragZones)
         @mousedown.prevent="applyStatus('done')"
         title="已解决"
       ><span class="bubble-done-icon">✅</span> 已解决</button>
+      <button
+        class="bubble-btn"
+        :class="{ active: editor?.isActive('status', { type: 'remark' }) }"
+        @mousedown.prevent="applyStatus('remark')"
+        title="备注"
+      >💬 备注</button>
       <div class="bubble-sep"></div>
       <button
         class="bubble-btn clear"
@@ -610,23 +514,30 @@ onBeforeUnmount(() => { scrollEl?.removeEventListener('scroll', updateDragZones)
     </div>
 
     <!-- 未完成事项总览：仅在文档含 H1 时渲染 -->
-    <div v-if="hasH1InDoc" class="todo-overview">
-      <template v-if="todoSections.length > 0">
-        <div v-for="sec in todoSections" :key="sec.title" class="todo-section">
-          <div class="todo-section-header" @click="toggleSection(sec.title)">
+    <div v-if="overview?.hasH1" class="todo-overview">
+      <template v-if="overview.visible.length">
+        <div v-for="sec in overview.visible" :key="sec.id" class="todo-section"
+          :class="[{ movable: !sec.implicit }, lineClass(sec.id)]" :data-id="sec.id">
+          <div class="todo-section-header" @mousedown.left.prevent="dragOverview($event, sec)"
+            @click="toggleSection(sec.id)">
             <span class="todo-section-title">{{ sec.title }}</span>
-            <span class="todo-badge">{{ sec.items.length }}</span>
-            <span class="todo-chevron">{{ expandedSections.has(sec.title) ? '▲' : '▼' }}</span>
+            <span v-if="sec.pending" class="todo-badge">{{ sec.pending }}</span>
+            <span v-else class="remark-count">💬 {{ sec.remarks }}</span>
+            <span class="todo-chevron">{{ expandedSections.has(sec.id) ? '▲' : '▼' }}</span>
           </div>
-          <div v-if="expandedSections.has(sec.title)" class="todo-items">
-            <div
-              v-for="(item, j) in sec.items"
-              :key="j"
-              class="todo-item"
-              @click="jumpToItem(item)"
-            >
-              <span class="todo-item-icon">{{ item.type === 'ing' ? '🟢' : '🟡' }}</span>
-              <span class="todo-item-text">{{ item.text }}</span>
+          <div v-if="expandedSections.has(sec.id)" class="todo-items">
+            <div v-for="item in sec.items" :key="item.id" class="todo-row"
+              :class="lineClass(item.id)" :data-id="item.id">
+              <div class="todo-item" :class="{ resolved: item.type === 'done' }"
+                @mousedown.left.prevent="dragOverview($event, sec, item)" @click="jumpToItem(item)">
+                <span class="todo-item-icon">{{ icons[item.type] }}</span>
+                <span class="todo-item-text">{{ item.text }}</span>
+              </div>
+              <div v-for="child in item.children" :key="child.id" class="todo-item child-remark"
+                @click="jumpToItem(child)">
+                <span class="todo-item-icon">💬</span>
+                <span class="todo-item-text">{{ child.text }}</span>
+              </div>
             </div>
           </div>
         </div>
@@ -664,14 +575,14 @@ onBeforeUnmount(() => { scrollEl?.removeEventListener('scroll', updateDragZones)
     <div class="drag-overlay-layer" aria-hidden="true">
       <!-- 拖拽手柄：悬停 H1 时浮现（hoveredZoneIdx 控制） -->
       <div
-        v-for="(zone, i) in dragZones"
-        :key="'hz-' + i"
+        v-for="zone in dragZones"
+        :key="zone.id"
         class="drag-zone"
-        :class="{ visible: hoveredZoneIdx === i }"
+        :class="{ visible: hoveredZoneIdx === zone.index }"
         :style="{ top: zone.top, left: zone.left, height: zone.height }"
-        @mouseenter="hoveredZoneIdx = i"
+        @mouseenter="hoveredZoneIdx = zone.index"
         @mouseleave="hoveredZoneIdx = -1"
-        @mousedown.prevent.stop="startSectionDrag($event, i)"
+        @mousedown.left.prevent.stop="startSectionDrag($event, zone.index)"
       ></div>
       <!-- 源区域半透明遮罩 -->
       <div
@@ -680,13 +591,7 @@ onBeforeUnmount(() => { scrollEl?.removeEventListener('scroll', updateDragZones)
         :style="{ top: sectionFade.top, height: sectionFade.height }"
       ></div>
       <!-- 插入指示线：渲染在遮罩之后，确保始终在最上层 -->
-      <div
-        v-for="(line, i) in insertLines"
-        :key="'il-' + i"
-        class="drag-insert-line"
-        :class="{ active: line.active }"
-        :style="{ top: line.top }"
-      ></div>
+      <div v-if="insertTop" class="drag-insert-line active" :style="{ top: insertTop }"></div>
     </div>
   </div>
 </template>

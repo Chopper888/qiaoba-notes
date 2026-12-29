@@ -1,13 +1,11 @@
 import { afterEach, describe, expect, it } from 'vitest'
+import { editorExtensions } from './editorExtensions'
 import { Editor } from '@tiptap/core'
-import StarterKit from '@tiptap/starter-kit'
-import { ContinuousOrderedList } from './continuousOrderedList'
-import { TabIndentList } from './tabIndentList'
 import { toMarkdown, fromMarkdown } from './markdown'
 
 let ed
 function load(html) {
-  ed = new Editor({ extensions: [StarterKit, TabIndentList, ContinuousOrderedList] })
+  ed = new Editor({ extensions: editorExtensions() })
   ed.chain().setContent(html, { emitUpdate: false }).setMeta('addToHistory', false).run()
 }
 afterEach(() => ed?.destroy())
@@ -168,5 +166,24 @@ it.each(['Backspace', 'Delete'])('空编号带子项时，%s 不擅自改变子�
   paragraph(3)
   key(k)
   expect(ed.getJSON()).toEqual(before)
+  roundTrip()
+})
+
+it.each(['ol', 'ul'])('%s 带状态拆项，Tab 进退和空项退出保持正常', tag => {
+  load('<' + tag + '><li><span data-status="remark">补充</span></li></' + tag + '>')
+  paragraph(0, true)
+  key('Enter')
+  expect(ed.state.doc.firstChild.childCount).toBe(2)
+  key('Tab')
+  expect(ed.state.selection.$from.depth).toBe(5)
+  ed.view.dispatch(ed.state.tr.insertText('普通子项'))
+  expect(ed.state.selection.$from.nodeBefore.marks).toEqual([])
+  roundTrip()
+  paragraph(1, true)
+  key('Enter')
+  key('Enter')
+  expect(ed.state.selection.$from.depth).toBe(3)
+  key('Enter')
+  expect(ed.state.selection.$from.depth).toBe(1)
   roundTrip()
 })

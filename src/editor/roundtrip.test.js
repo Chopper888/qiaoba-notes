@@ -1,14 +1,11 @@
 import { describe, expect, it, afterEach, vi } from 'vitest'
+import { editorExtensions } from './editorExtensions'
 import { Editor } from '@tiptap/core'
-import StarterKit from '@tiptap/starter-kit'
-import Image from '@tiptap/extension-image'
-import { ContinuousOrderedList } from './continuousOrderedList'
-import { TabIndentList } from './tabIndentList'
 import { toMarkdown, fromMarkdown } from './markdown'
 
 let ed
 const make = html => {
-  ed = new Editor({ extensions: [StarterKit, Image, ContinuousOrderedList, TabIndentList] })
+  ed = new Editor({ extensions: editorExtensions() })
   ed.chain().setContent(html, { emitUpdate: false }).setMeta('addToHistory', false).run()
   return ed
 }
@@ -45,7 +42,7 @@ describe('编辑、保存、重开', () => {
   ])('%s', html => {make(html);reload()})
   it('载入不发更新，也不会撤销到空白', () => {
     const update = vi.fn()
-    ed = new Editor({ extensions: [StarterKit], onUpdate: update })
+    ed = new Editor({ extensions: editorExtensions(), onUpdate: update })
     ed.chain().setContent(fromMarkdown('甲\n\n\n\n乙'), {emitUpdate:false}).setMeta('addToHistory',false).run()
     expect(update).not.toHaveBeenCalled()
     expect(ed.commands.undo()).toBe(false)
@@ -129,5 +126,18 @@ describe('连续编辑和光标恢复', () => {
   it('多次重开不增加空段', () => {
     make('<p>甲<br><br>乙</p><p></p><p></p><p>丙</p>')
     for (let i = 0; i < 5; i++) reload()
+  })
+})
+
+describe('任务状态的 Markdown 兼容', () => {
+  it.each(['ing', 'todo', 'done', 'remark'])('%s 保留状态，不保存图标或排序', type => {
+    const span = '<span data-status="' + type + '">跟进</span>'
+    make('<p>' + span + '</p>')
+    expect(toMarkdown(ed.getHTML())).toBe(span)
+    reload()
+  })
+  it('列表父任务、子备注和混合格式可重开', () => {
+    make('<h1>项目</h1><ol><li><span data-status="done">完成</span><ul><li><span data-status="remark">记得<strong>通知</strong>甲</span></li></ul></li></ol>')
+    reload()
   })
 })
