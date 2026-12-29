@@ -1,5 +1,6 @@
 <script setup>
 import { ref } from 'vue'
+import { invoke } from '@tauri-apps/api/core'
 import { relaunch } from '@tauri-apps/plugin-process'
 
 const props = defineProps({
@@ -15,6 +16,7 @@ async function doUpdate() {
   phase.value = 'downloading'
   progress.value = 0
   try {
+    await invoke('prepare_update', { active: true })
     let downloaded = 0
     let total = 0
     await props.update.downloadAndInstall((event) => {
@@ -30,6 +32,7 @@ async function doUpdate() {
     phase.value = 'done'
     await relaunch()
   } catch (e) {
+    await invoke('prepare_update', { active: false }).catch(console.error)
     phase.value = 'error'
     errorMsg.value = String(e)
   }

@@ -6,6 +6,37 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 use chrono::Local;
 
+use std::io::Write;
+use std::path::Path;
+use std::sync::{Mutex, atomic::AtomicBool};
+use tempfile::NamedTempFile;
+
+static NOTE_IO: Mutex<()> = Mutex::new(());
+static UPDATING: AtomicBool = AtomicBool::new(false);
+
+fn store_note(path: &Path, content: &str, new_file: bool) -> std::io::Result<()> {
+    // 同一目录内写完、同步、校验，再一次性替换。失败时原件仍在。
+    let dir = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    fs::create_dir_all(dir)?;
+    let mut temp = NamedTempFile::new_in(dir)?;
+    temp.write_all(content.as_bytes())?;
+    temp.as_file().sync_all()?;
+    if fs::read(temp.path())? != content.as_bytes() {
+        return Err(std::io::Error::other("便笺写入校验失败"));
+    }
+    if new_file {
+        temp.persist_noclobber(path).map_err(|e| e.error)?;
+    } else {
+        temp.persist(path).map_err(|e| e.error)?;
+    }
+    Ok(())
+}
+
+fn read_existing(path: &Path) -> Result<(NoteMeta, String), String> {
+    let raw = fs::read_to_string(path).map_err(|e| format!("原便笺无法读取，已停止保存。{e}"))?;
+    Ok(parse_file(&raw))
+}
+
 static NOTE_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -47,6 +78,11 @@ struct NoteListItem {
 }
 
 fn notes_dir() -> PathBuf {
+    #[cfg(debug_assertions)]
+    return dirs::data_local_dir().expect("需要本地应用数据目录")
+        .join("QiaobaNotes-DEV").join("StickyNotesData");
+
+    #[cfg(not(debug_assertions))]
     dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("StickyNotesData")
@@ -214,7 +250,7 @@ fn parse_file(raw: &str) -> (NoteMeta, String) {
     (meta, body.to_string())
 }
 
-fn write_file(id: &str, meta: &NoteMeta, body: &str) -> Result<(), String> {
+fn write_file(id: &str, meta: &NoteMeta, body: &str, new_file: bool) -> Result<(), String> {
     ensure_dir();
     let content = format!(
         "---\ntitle: {}\ncreated: {}\nmodified: {}\nx: {}\ny: {}\nwidth: {}\nheight: {}\nfloating: {}\n---\n{}",
@@ -228,7 +264,7 @@ fn write_file(id: &str, meta: &NoteMeta, body: &str) -> Result<(), String> {
         meta.floating,
         body
     );
-    fs::write(note_path(id), content).map_err(|e| e.to_string())
+    store_note(&note_path(id), &content, new_file).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -355,6 +391,7 @@ fn save_note(
     id: String,
     title: String,
     content: String,
+    original: String,
     x: f64,
     y: f64,
     width: f64,
@@ -362,24 +399,30 @@ fn save_note(
     floating: bool,
 ) -> Result<(), String> {
     let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-    let title = if !title.is_empty() {
+    let _lock = NOTE_IO.lock().map_err(|_| "保存锁不可用")?;
+    let (old, body) = read_existing(&note_path(&id))?;
+    if body != original {
+        return Err("原便笺已被其他窗口修改，已保留当前编辑内容，请先复制留存。".into());
+    }
+    let edited = content != body || (!title.is_empty() && title != old.title);
+    let title = if !edited {
+        old.title
+    } else if !title.is_empty() {
         title
     } else {
         content
             .lines()
+            .map(|l| strip_html(l))
             .find(|l| !l.trim().is_empty())
-            .unwrap_or("")
+            .unwrap_or_default()
             .trim_start_matches(['#', ' '])
             .trim()
             .to_string()
     };
-    let created = fs::read_to_string(note_path(&id))
-        .ok()
-        .map(|raw| parse_file(&raw).0.created)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| now.clone());
-    let meta = NoteMeta { title, created, modified: now, x, y, width, height, floating };
-    write_file(&id, &meta, &content)
+    let created = if old.created.is_empty() { now.clone() } else { old.created };
+    let modified = if edited { now } else { old.modified };
+    let meta = NoteMeta { title, created, modified, x, y, width, height, floating };
+    write_file(&id, &meta, &content, false)
 }
 
 #[tauri::command]
@@ -392,12 +435,16 @@ fn create_note() -> Result<String, String> {
     let now_str = now.format("%Y-%m-%d %H:%M:%S").to_string();
     let meta = NoteMeta { created: now_str.clone(), modified: now_str, ..NoteMeta::default() };
     ensure_dir();
-    write_file(&id, &meta, "")?;
+    write_file(&id, &meta, "", true)?;
     Ok(id)
 }
 
 #[tauri::command]
-fn delete_note(id: String) -> Result<(), String> {
+fn delete_note(app: AppHandle, id: String) -> Result<(), String> {
+    if app.get_webview_window(&format!("note-{id}")).is_some() {
+        return Err("这条便笺仍在编辑中，请先关闭对应窗口，再删除。".into());
+    }
+    let _lock = NOTE_IO.lock().map_err(|_| "暂时不能删除")?;
     fs::remove_file(note_path(&id)).map_err(|e| e.to_string())?;
     // 同步清理置顶记录，避免孤儿数据累积
     let mut pins = load_pins();
@@ -415,19 +462,19 @@ fn delete_note(id: String) -> Result<(), String> {
 
 #[tauri::command]
 async fn open_note_window(app: AppHandle, id: String) -> Result<(), String> {
+    if UPDATING.load(Ordering::SeqCst) {
+        return Err("正在更新，请稍后再打开便笺".into());
+    }
     let label = format!("note-{}", id);
     if let Some(win) = app.get_webview_window(&label) {
         win.show().ok();
         win.set_focus().ok();
         return Ok(());
     }
-    let meta = fs::read_to_string(note_path(&id))
-        .ok()
-        .map(|raw| parse_file(&raw).0)
-        .unwrap_or_default();
+    let (meta, _) = read_existing(&note_path(&id))?;
 
     WebviewWindowBuilder::new(&app, &label, WebviewUrl::App("/".into()))
-        .title("便签")
+        .title(if cfg!(debug_assertions) { "乔巴便笺 DEV · 编辑" } else { "便签" })
         .inner_size(meta.width.max(200.0), meta.height.max(150.0))
         .position(meta.x, meta.y)
         .decorations(false)
@@ -459,8 +506,13 @@ fn get_window_position(window: tauri::WebviewWindow) -> Result<serde_json::Value
 }
 
 #[tauri::command]
-fn close_window(window: tauri::WebviewWindow) -> Result<(), String> {
-    window.close().map_err(|e| e.to_string())
+fn prepare_update(app: AppHandle, active: bool) -> Result<(), String> {
+    UPDATING.store(active, Ordering::SeqCst);
+    if active && app.webview_windows().keys().any(|k| k.starts_with("note-")) {
+        UPDATING.store(false, Ordering::SeqCst);
+        return Err("请先保存并关闭所有便笺窗口，再更新。".into());
+    }
+    Ok(())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -478,7 +530,7 @@ pub fn run() {
             open_note_window,
             set_always_on_top,
             get_window_position,
-            close_window,
+            prepare_update,
             toggle_pin,
             reorder_pins,
         ])
@@ -489,6 +541,47 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn dev_is_isolated() {
+        assert!(notes_dir().ends_with("QiaobaNotes-DEV/StickyNotesData"));
+        assert_ne!(notes_dir(), dirs::home_dir().unwrap().join("StickyNotesData"));
+    }
+
+    #[test]
+    fn atomic_save_never_clobbers_on_create() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.md");
+        store_note(&path, "旧内容", true).unwrap();
+        assert!(store_note(&path, "错误覆盖", true).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "旧内容");
+        store_note(&path, "新内容", false).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "新内容");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn deleted_note_refuses_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gone.md");
+        assert!(read_existing(&path).is_err());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn failed_replace_keeps_original() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.md");
+        store_note(&path, "已保存", true).unwrap();
+        let guard = fs::OpenOptions::new().read(true).share_mode(1).open(&path).unwrap();
+        assert!(store_note(&path, "不应写入", false).is_err());
+        drop(guard);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "已保存");
+    }
+
 
     #[test]
     fn parse_file_reads_new_floating_field() {

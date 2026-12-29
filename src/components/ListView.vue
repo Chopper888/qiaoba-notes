@@ -3,6 +3,7 @@ import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 
+const isDev = import.meta.env.DEV || import.meta.env.MODE === 'preview-notes'
 const notes = ref([])
 const searchQuery = ref('')
 const listError = ref('')
@@ -67,8 +68,12 @@ async function confirmDelete() {
   const id = deleteTargetId.value
   deleteTargetId.value = null
   if (!id) return
-  await invoke('delete_note', { id })
-  await loadNotes()
+  try {
+    await invoke('delete_note', { id })
+    await loadNotes()
+  } catch (err) {
+    listError.value = String(err)
+  }
 }
 
 function formatDate(str) {
@@ -210,7 +215,7 @@ onBeforeUnmount(() => {
 <template>
   <div class="list-view">
     <div class="list-header">
-      <span class="list-title">乔巴便笺</span>
+      <span class="list-title">乔巴便笺 <small v-if="isDev" style="color:#ad3e13">DEV · 独立资料</small></span>
       <button class="btn-new" @click="newNote">+ 新建</button>
     </div>
 

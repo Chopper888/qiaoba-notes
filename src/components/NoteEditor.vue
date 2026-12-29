@@ -8,12 +8,10 @@ import Link from '@tiptap/extension-link'
 import Placeholder from '@tiptap/extension-placeholder'
 import { Mark, mergeAttributes, Extension } from '@tiptap/core'
 import { TextSelection, AllSelection } from '@tiptap/pm/state'
-import TurndownService from 'turndown'
-import { marked } from 'marked'
+import { fromMarkdown, toMarkdown } from '../editor/markdown.js'
 import { openUrl } from '@tauri-apps/plugin-opener'
 import { ContinuousOrderedList } from '../editor/continuousOrderedList.js'
 import { TabIndentList } from '../editor/tabIndentList.js'
-import { fixOrderedListStructure } from '../editor/fixOrderedListStructure.js'
 
 const props = defineProps({ initialContent: String })
 const emit = defineEmits(['change'])
@@ -63,34 +61,6 @@ const ProgressiveSelectAll = Extension.create({
       },
     }
   },
-})
-
-// ── Turndown：HTML → Markdown ────────────────────────────────────────────────
-const td = new TurndownService({ headingStyle: 'atx', bulletListMarker: '-', codeBlockStyle: 'fenced' })
-td.addRule('underline', {
-  filter: ['u'],
-  replacement: content => `<u>${content}</u>`,
-})
-td.keep(['u'])
-td.addRule('listItemParagraph', {
-  filter: node => node.nodeName === 'P' && node.parentNode?.nodeName === 'LI',
-  replacement: content => content,
-})
-td.addRule('orderedListItem', {
-  filter: node => node.nodeName === 'LI' && node.parentNode?.nodeName === 'OL',
-  replacement: (content) => {
-    // 续行缩进3格（与"1. "等宽），防止嵌套 bullet 被 marked 解析为独立列表
-    const body = content
-      .replace(/^\n+/, '')
-      .replace(/\n+$/, '')
-      .replace(/\n/g, '\n   ')
-    return '\n1. ' + body
-  },
-})
-td.addRule('statusMark', {
-  filter: node => node.nodeName === 'SPAN' && node.hasAttribute('data-status'),
-  replacement: (content, node) =>
-    `<span data-status="${node.getAttribute('data-status')}">${content}</span>`,
 })
 
 // ── H1 模块化拖拽排序 ────────────────────────────────────────────────────────
@@ -190,10 +160,7 @@ async function doReorder(pre, sections) {
   currentPre = pre
   currentH1s = sections
   const md = joinSections(pre, sections)
-  const rawHtml = String(await marked.parse(md))
-  const html = fixOrderedListStructure(rawHtml)
-  // emitUpdate=true：触发 onUpdate → emit change → 保存，同时刷新 currentH1s
-  editor.value.commands.setContent(html, true)
+  editor.value.commands.setContent(fromMarkdown(md), { emitUpdate: true })
   await nextTick()
   updateDragZones()
 }
@@ -470,7 +437,7 @@ function handlePaste(view, event) {
 // ── 编辑器 ───────────────────────────────────────────────────────────────────
 const editor = useEditor({
   extensions: [
-    StarterKit.configure({ heading: { levels: [1, 2, 3] } }),
+    StarterKit.configure({ link: false, underline: false, heading: { levels: [1, 2, 3] } }),
     Underline,
     Image.configure({ inline: false }),
     Link.configure({ openOnClick: false }),
@@ -486,7 +453,7 @@ const editor = useEditor({
     handlePaste,
   },
   onUpdate({ editor }) {
-    const md = td.turndown(editor.getHTML())
+    const md = toMarkdown(editor.getHTML())
     const { pre, sections } = extractSections(md)
     currentPre = pre
     currentH1s = sections
@@ -512,9 +479,8 @@ onMounted(async () => {
   const { pre, sections } = extractSections(initMd)
   currentPre = pre
   currentH1s = sections
-  const rawHtml = String(await marked.parse(initMd))
-  const html = fixOrderedListStructure(rawHtml)
-  editor.value.commands.setContent(html, false)
+  editor.value.chain().setContent(fromMarkdown(initMd), { emitUpdate: false })
+    .setMeta('addToHistory', false).run()
   await nextTick()
   updateDragZones()
   updateTodoOverview()

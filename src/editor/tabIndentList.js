@@ -1,6 +1,6 @@
 import { Extension } from '@tiptap/core'
 import { sinkListItem, liftListItem } from '@tiptap/pm/schema-list'
-import { Fragment } from '@tiptap/pm/model'
+import { TextSelection } from '@tiptap/pm/state'
 
 const LIST_TYPES = new Set(['orderedList', 'bulletList'])
 const isList = node => node && LIST_TYPES.has(node.type.name)
@@ -21,31 +21,32 @@ export function sinkListItemCrossList(itemType) {
       return base(state, dispatch)
     }
 
-    const list = range.parent        // 当前项所在的列表（<ol>/<ul>）
-    const listPos = range.start - 1  // 该列表节点在文档中的位置
-    // 找上一个列表项：遍历 listPos 之前所有 listItem，取最后一个
-    let prevItemPos = -1
-    state.doc.nodesBetween(0, listPos, (node, pos) => {
-      if (node.type.name === 'listItem') prevItemPos = pos
-    })
-    if (prevItemPos < 0) return false
-    const prevItem = state.doc.nodeAt(prevItemPos)
-    if (!prevItem || prevItem.type !== type) return false
+    // 仅允许同一章节的顶层列表跨段落/图片缩进，不能把子项移进祖先。
+    if (range.depth !== 1 || !(state.selection instanceof TextSelection)) return false
+    const list = range.parent
+    const listPos = range.start - 1
+    let cursor = listPos
+    let previous
+    while (cursor > 0) {
+      const sibling = state.doc.resolve(cursor).nodeBefore
+      if (isList(sibling)) { previous = sibling; break }
+      if (!sibling || !['paragraph', 'image'].includes(sibling.type.name)) return false
+      cursor -= sibling.nodeSize
+    }
+    if (!previous || previous.lastChild?.type !== type) return false
     if (!dispatch) return true
 
-    const firstItem = list.firstChild
-    const nestedList = list.type.create(null, Fragment.from(firstItem))
-    const insertPos = prevItemPos + prevItem.nodeSize - 1  // 上一个列表项的内容末尾
+    const selected = list.content.cutByIndex(range.startIndex, range.endIndex)
+    const tail = previous.lastChild.lastChild
+    const append = tail?.type === list.type
+    const insertPos = cursor - (append ? 3 : 2)
     const tr = state.tr
-    if (list.childCount === 1) {
-      // 列表只有这一项：整体移入上一个列表项
-      tr.delete(listPos, listPos + list.nodeSize)
-      tr.insert(insertPos, nestedList)
-    } else {
-      // 列表有多项：只移动首项，其余项留在原列表（编号由 ContinuousOrderedList 重算）
-      tr.delete(range.start, range.end)
-      tr.insert(insertPos, nestedList)
-    }
+    if (range.endIndex === list.childCount) tr.delete(listPos, listPos + list.nodeSize)
+    else tr.delete(range.start, range.end)
+    tr.insert(insertPos, append ? selected : list.type.create(null, selected))
+    const delta = insertPos + (append ? 0 : 1) - range.start
+    const { anchor, head } = state.selection
+    tr.setSelection(TextSelection.create(tr.doc, anchor + delta, head + delta))
     dispatch(tr.scrollIntoView())
     return true
   }
@@ -53,6 +54,7 @@ export function sinkListItemCrossList(itemType) {
 
 // 返回"空段落且夹在两个列表之间"时的段落范围，否则返回 null。
 function emptyParagraphBetweenLists(state) {
+  if (!state.selection.empty) return null
   const { $from } = state.selection
   const para = $from.parent
   if (para.type.name !== 'paragraph' || para.content.size !== 0) return null
@@ -76,10 +78,10 @@ export const TabIndentList = Extension.create({
   priority: 200,
   addKeyboardShortcuts() {
     const sink = sinkListItemCrossList('listItem')
-    const lift = liftListItem('listItem')
+
     return {
       Tab: () => sink(this.editor.state, this.editor.view.dispatch),
-      'Shift-Tab': () => lift(this.editor.state, this.editor.view.dispatch),
+      'Shift-Tab': () => liftListItem(this.editor.schema.nodes.listItem)(this.editor.state, this.editor.view.dispatch),
       Backspace: () => deleteEmptyParagraphBetweenLists(this.editor.state, this.editor.view.dispatch),
       Delete: () => deleteEmptyParagraphBetweenLists(this.editor.state, this.editor.view.dispatch),
     }

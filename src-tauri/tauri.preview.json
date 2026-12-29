@@ -1,0 +1,11 @@
+{
+  "identifier": "com.chopper888.qiaoba-notes.preview",
+  "productName": "乔巴便笺 DEV",
+  "build": { "beforeBuildCommand": "npm run build -- --mode preview-notes" },
+  "app": {
+    "windows": [
+      { "label": "main", "title": "乔巴便笺 DEV · 独立测试", "width": 380, "height": 620, "minWidth": 300, "minHeight": 400, "center": true }
+    ]
+  },
+  "bundle": { "active": false, "createUpdaterArtifacts": false }
+}

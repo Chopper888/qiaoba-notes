@@ -3,6 +3,7 @@ import { ref, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import NoteEditor from './NoteEditor.vue'
+import { createSaveQueue } from '../saveQueue'
 
 const appWindow = getCurrentWindow()
 const props = defineProps({ noteId: String })
@@ -21,36 +22,46 @@ let saveTimer = null
 let latestMd = ''
 let unlistenClose = null
 
+const saveError = ref('')
+const closing = ref(false)
+let flush
+const position = () => invoke('get_window_position')
+
 async function loadNote() {
   try {
-    const data = await invoke('read_note', { id: props.noteId })
+    const [data, pos] = await Promise.all([
+      invoke('read_note', { id: props.noteId }),
+      position(),
+    ])
     initialContent.value = data.content
     isFloating.value = data.meta.floating
     noteTitle.value = data.meta.title
     latestMd = data.content
+    const snapshot = geometry => ({
+      ...geometry, title: isTitleEditing.value ? titleBeforeEdit : noteTitle.value,
+      content: latestMd, floating: isFloating.value,
+    })
+    flush = createSaveQueue(
+      snapshot(pos),
+      async () => snapshot(await position()),
+      (next, original) => invoke('save_note', { id: props.noteId, ...next, original }),
+    )
     isLoaded.value = true
   } catch (e) {
     console.error('load note error', e)
-    loadError.value = '该便签读取失败'
+    loadError.value = '该便笺读取失败'
   }
 }
 
 async function saveNote() {
-  if (!isLoaded.value) return
+  if (!isLoaded.value) return true
   try {
-    const pos = await invoke('get_window_position')
-    await invoke('save_note', {
-      id: props.noteId,
-      title: noteTitle.value,
-      content: latestMd,
-      x: pos.x,
-      y: pos.y,
-      width: pos.width,
-      height: pos.height,
-      floating: isFloating.value,
-    })
+    await flush()
+    saveError.value = ''
+    return true
   } catch (e) {
-    console.error('save error', e)
+    saveError.value = '保存失败，内容仍在窗口中。' + String(e)
+    return false
   }
 }
 
@@ -105,19 +116,28 @@ function cancelEditTitle() {
   isTitleEditing.value = false
 }
 
-async function closeWindow() {
-  clearTimeout(saveTimer)
-  await saveNote()
-  await invoke('close_window')
+function closeWindow() {
+  if (!closing.value) appWindow.close()
 }
 
 onMounted(async () => {
-  await loadNote()
-  // 任何关闭路径（含整体退出时窗口被关闭）都先强制落盘，再放行关闭
-  unlistenClose = await appWindow.onCloseRequested(async () => {
+  unlistenClose = await appWindow.onCloseRequested(async event => {
+    if (closing.value) {
+      event.preventDefault()
+      return
+    }
+    closing.value = true
+    if (isTitleEditing.value) {
+      noteTitle.value = noteTitle.value.trim() || titleBeforeEdit
+      isTitleEditing.value = false
+    }
     clearTimeout(saveTimer)
-    await saveNote()
+    if (!await saveNote()) {
+      event.preventDefault()
+      closing.value = false
+    }
   })
+  await loadNote()
 })
 
 onBeforeUnmount(() => {
@@ -127,7 +147,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="note-window">
+  <div class="note-window" :inert="closing">
     <div class="note-titlebar">
       <!-- 左侧拖动把手 -->
       <div class="titlebar-drag" @mousedown="startDrag"></div>
@@ -144,7 +164,7 @@ onBeforeUnmount(() => {
           class="title-input"
           v-model="noteTitle"
           @blur="finishEditTitle"
-          @keydown.enter.prevent="finishEditTitle"
+          @keydown.enter="!$event.isComposing && finishEditTitle()"
           @keydown.escape="cancelEditTitle"
           @mousedown.stop
           @click.stop
@@ -166,6 +186,9 @@ onBeforeUnmount(() => {
 
     <div v-if="actionError" class="note-action-error">{{ actionError }}</div>
 
+    <div v-if="saveError" class="note-action-error" role="alert">
+      {{ saveError }} <button @click="saveNote">重试保存</button>
+    </div>
     <div v-if="loadError" class="note-error">{{ loadError }}</div>
     <NoteEditor
       v-else-if="isLoaded"

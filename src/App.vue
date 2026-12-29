@@ -7,7 +7,7 @@ import NoteWindow from './components/NoteWindow.vue'
 import UpdateDialog from './components/UpdateDialog.vue'
 
 const noteId = ref(null)
-const isDev = import.meta.env.DEV
+const isDev = import.meta.env.DEV || import.meta.env.MODE === 'preview-notes'
 const pendingUpdate = ref(null)
 
 onMounted(async () => {
@@ -15,6 +15,8 @@ onMounted(async () => {
   if (label.startsWith('note-')) {
     noteId.value = label.replace('note-', '')
   } else {
+    noteId.value = ''
+    if (isDev) return
     try {
       const update = await check()
       if (update?.available) {
@@ -28,9 +30,9 @@ onMounted(async () => {
 </script>
 
 <template>
-  <div v-if="isDev" class="dev-banner">DEV</div>
+  <div v-if="isDev && noteId" class="dev-banner">DEV</div>
   <NoteWindow v-if="noteId" :note-id="noteId" />
-  <ListView v-else />
+  <ListView v-else-if="noteId === ''" />
   <UpdateDialog
     v-if="pendingUpdate"
     :update="pendingUpdate"

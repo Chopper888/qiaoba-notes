@@ -10,11 +10,9 @@ describe('fixOrderedListStructure 有序列表结构修正', () => {
     expect(fixOrderedListStructure('普通文本')).toBe('普通文本')
   })
 
-  it('紧跟 <ol> 的 <ul> 移入最后一个 <li> 成为嵌套子列表', () => {
-    const input = '<ol><li><p>第一项</p></li></ol><ul><li><p>子项</p></li></ul>'
-    const out = fixOrderedListStructure(input)
-    // <ul> 应嵌套进 <ol> 的最后一个 <li> 内
-    expect(out).toBe('<ol><li><p>第一项</p><ul><li><p>子项</p></li></ul></li></ol>')
+  it('同级的无序列表不应被移入前一项', () => {
+    const input = '<ol><li><p>第一项</p></li></ol><ul><li><p>同级项</p></li></ul>'
+    expect(fixOrderedListStructure(input)).toBe(input)
   })
 
   it('相邻 <ol> 合并使编号连续', () => {
