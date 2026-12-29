@@ -635,3 +635,27 @@ html, body, #app {
   pointer-events: none;
   user-select: none;
 }
+
+/* 便笺引用与反向引用 */
+.tool-btn.link-note { color: #186760; }
+.tiptap .note-reference {
+  display: inline; cursor: pointer; color: #126660; background: #dcf0e7;
+  padding: 1px 5px; border-radius: 4px; box-decoration-break: clone;
+  -webkit-box-decoration-break: clone; overflow-wrap: anywhere;
+}
+.tiptap .note-reference::before { content: '↗ '; font-weight: 700; }
+.tiptap .note-reference:hover { background: #c6e8d9; text-decoration: underline; }
+.tiptap .note-reference.unavailable { background: #edebe3; color: #817d72; text-decoration: line-through; }
+.ref-panel { flex-shrink:0; border-top:1px solid #e6dfb6; background:#fffbe3; font-size:12px; }
+.ref-panel button, .ref-menu button {
+  border:0; cursor:pointer; background:transparent; color:#27645f; padding:7px 13px;
+  text-align:left; width:100%; display:block; font:inherit; overflow:hidden; white-space:nowrap; text-overflow:ellipsis;
+}
+.ref-panel .ref-toggle { display:flex; justify-content:space-between; font-weight:600; }
+.ref-toggle span:last-child { font-weight:400; color:#796f42; }
+.ref-items { max-height:25vh; overflow-y:auto; }
+.ref-panel button:hover, .ref-menu button:hover { background:#fbf1bd; }
+.ref-shade { position:fixed; inset:0; z-index:9999; }
+.ref-menu { position:fixed; width:140px; padding:4px; background:#fffefa; border:1px solid #ded8bf; border-radius:8px; box-shadow:0 5px 18px #36260726; }
+.ref-menu button { font-size:13px; color:#403b28; border-radius:4px; }
+.link-notice { position:absolute; bottom:12px; left:10px; right:10px; background:#3e392d; color:white; font-size:12px; padding:8px 12px; border-radius:7px; z-index:210; pointer-events:none; }

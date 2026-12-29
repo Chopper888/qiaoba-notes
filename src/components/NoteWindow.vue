@@ -91,16 +91,38 @@ function minimize() {
   appWindow.minimize()
 }
 
-async function startDrag(e) {
-  if (e.button === 0) {
-    await appWindow.startDragging()
+// 原生拖动会吞掉第二次点击。超过移动阈值才把手势交给系统。
+function startDrag(e) {
+  if (isTitleEditing.value || !isLoaded.value || e.button !== 0 || e.target.closest('button,input')) return
+  stopDrag()
+  const move = event => {
+    if (!(event.buttons & 1)) return stopDrag()
+    if (Math.hypot(event.clientX - e.clientX, event.clientY - e.clientY) < 4) return
+    stopDrag()
+    appWindow.startDragging().catch(console.error)
   }
+  stopDrag = () => {
+    window.removeEventListener('mousemove', move)
+    window.removeEventListener('mouseup', stopDrag)
+    window.removeEventListener('blur', stopDrag)
+  }
+  window.addEventListener('mousemove', move)
+  window.addEventListener('mouseup', stopDrag)
+  window.addEventListener('blur', stopDrag)
+}
+
+let stopDrag = () => {}
+function doubleClickTitle(e) {
+  if (!e.target.closest('button,input')) startEditTitle()
 }
 
 async function startEditTitle() {
+  if (!isLoaded.value || isTitleEditing.value) return
+  stopDrag()
   titleBeforeEdit = noteTitle.value
   isTitleEditing.value = true
   await nextTick()
+  titleInputRef.value?.focus()
   titleInputRef.value?.select()
 }
 
@@ -142,18 +164,19 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   clearTimeout(saveTimer)
+  stopDrag()
   unlistenClose?.()
 })
 </script>
 
 <template>
   <div class="note-window" :inert="closing">
-    <div class="note-titlebar">
+    <div class="note-titlebar" @mousedown="startDrag" @dblclick="doubleClickTitle">
       <!-- 左侧拖动把手 -->
-      <div class="titlebar-drag" @mousedown="startDrag"></div>
+      <div class="titlebar-drag"></div>
 
       <!-- 标题区域：拖动 = 移动窗口；点 ✎ = 编辑标题 -->
-      <div class="titlebar-title" @mousedown="!isTitleEditing && startDrag($event)">
+      <div class="titlebar-title" title="双击编辑标题，按住拖动窗口">
         <template v-if="!isTitleEditing">
           <span class="title-text">{{ noteTitle || '无标题' }}</span>
           <button class="btn-title-edit" @mousedown.stop @click.stop="startEditTitle" title="编辑标题">✎</button>
@@ -193,6 +216,8 @@ onBeforeUnmount(() => {
     <NoteEditor
       v-else-if="isLoaded"
       :initial-content="initialContent"
+      :note-id="props.noteId"
+      :save-source="saveNote"
       @change="onContentChange"
     />
   </div>

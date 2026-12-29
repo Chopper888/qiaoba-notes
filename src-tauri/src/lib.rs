@@ -3,7 +3,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 use chrono::Local;
 
 use std::io::Write;
@@ -75,12 +75,14 @@ struct NoteListItem {
     pinned: bool,
     pin_time: String,
     error: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    candidate: Option<String>,
 }
 
 fn notes_dir() -> PathBuf {
     #[cfg(debug_assertions)]
     return dirs::data_local_dir().expect("需要本地应用数据目录")
-        .join("QiaobaNotes-DEV2").join("StickyNotesData");
+        .join("QiaobaNotes-DEV3").join("StickyNotesData");
 
     #[cfg(not(debug_assertions))]
     dirs::home_dir()
@@ -159,6 +161,26 @@ fn note_path(id: &str) -> PathBuf {
 
 fn ensure_dir() {
     fs::create_dir_all(notes_dir()).ok();
+}
+
+// 预览和自动标题只展示便笺链接的文字，不暴露内部文件名。
+fn display_line(line: &str) -> String {
+    let mut text = strip_html(line);
+    let mut offset = 0;
+    while let Some(index) = text[offset..].find("](qbnote:") {
+        let start = offset + index;
+        offset = start + "](qbnote:".len();
+        let Some(length) = text[offset..].find(')') else { break };
+        if !text[offset..offset + length].chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+            continue;
+        }
+        if let Some(left) = text[..start].rfind('[') {
+            text.replace_range(start..=offset + length, "");
+            text.remove(left);
+            offset = start - 1;
+        }
+    }
+    text
 }
 
 fn strip_html(s: &str) -> String {
@@ -268,9 +290,11 @@ fn write_file(id: &str, meta: &NoteMeta, body: &str, new_file: bool) -> Result<(
 }
 
 #[tauri::command]
-fn list_notes() -> Vec<NoteListItem> {
+fn list_notes(references_for: Option<String>) -> Vec<NoteListItem> {
+    // 只把可能包含该链接的正文交给 Markdown 解析器，排除示例代码等误匹配。
+    let needle = references_for.map(|id| format!("qbnote:{id}"));
     ensure_dir();
-    reconcile_pins();
+    if needle.is_none() { reconcile_pins(); }
     let pins = load_pins();
     let mut items: Vec<NoteListItem> = fs::read_dir(notes_dir())
         .ok()
@@ -293,6 +317,7 @@ fn list_notes() -> Vec<NoteListItem> {
                         pinned: false,
                         pin_time: String::new(),
                         error: true,
+                        candidate: None,
                     });
                 }
             };
@@ -310,7 +335,7 @@ fn list_notes() -> Vec<NoteListItem> {
             let title = if title.is_empty() { "无标题".to_string() } else { title };
             let preview: String = body
                 .lines()
-                .map(|l| strip_html(l.trim_start_matches(['#', '-', '*', ' '])))
+                .map(|l| display_line(l.trim_start_matches(['#', '-', '*', ' '])))
                 .filter(|l| !l.is_empty())
                 .take(3)
                 .collect::<Vec<_>>()
@@ -328,6 +353,7 @@ fn list_notes() -> Vec<NoteListItem> {
                 pinned: is_pinned,
                 pin_time,
                 error: false,
+                candidate: needle.as_ref().filter(|key| body.contains(key.as_str())).map(|_| body),
             })
         })
         .collect();
@@ -388,6 +414,7 @@ fn read_note(id: String) -> Result<serde_json::Value, String> {
 
 #[tauri::command]
 fn save_note(
+    app: AppHandle,
     id: String,
     title: String,
     content: String,
@@ -405,6 +432,8 @@ fn save_note(
         return Err("原便笺已被其他窗口修改，已保留当前编辑内容，请先复制留存。".into());
     }
     let edited = content != body || (!title.is_empty() && title != old.title);
+    let links_changed = body != content && (body.contains("qbnote:") || content.contains("qbnote:"));
+    let old_title = old.title.clone();
     let title = if !edited {
         old.title
     } else if !title.is_empty() {
@@ -412,7 +441,7 @@ fn save_note(
     } else {
         content
             .lines()
-            .map(|l| strip_html(l))
+            .map(display_line)
             .find(|l| !l.trim().is_empty())
             .unwrap_or_default()
             .trim_start_matches(['#', ' '])
@@ -422,20 +451,30 @@ fn save_note(
     let created = if old.created.is_empty() { now.clone() } else { old.created };
     let modified = if edited { now } else { old.modified };
     let meta = NoteMeta { title, created, modified, x, y, width, height, floating };
-    write_file(&id, &meta, &content, false)
+    write_file(&id, &meta, &content, false)?;
+    drop(_lock);
+    if links_changed || old_title != meta.title {
+        let _ = app.emit("note-links-changed", &id);
+    }
+    Ok(())
 }
 
 #[tauri::command]
-fn create_note() -> Result<String, String> {
+fn create_note(app: AppHandle, title: Option<String>) -> Result<String, String> {
+    let title = title.unwrap_or_default();
+    if title.contains(['\r', '\n']) {
+        return Err("标题不能换行".into());
+    }
     let now = Local::now();
     let secs = now.format("%Y%m%d_%H%M%S").to_string();
     let nanos = now.timestamp_subsec_nanos();
     let seq = NOTE_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
     let id = format!("{}_{:09}_{}", secs, nanos, seq);
     let now_str = now.format("%Y-%m-%d %H:%M:%S").to_string();
-    let meta = NoteMeta { created: now_str.clone(), modified: now_str, ..NoteMeta::default() };
+    let meta = NoteMeta { title: title.trim().to_string(), created: now_str.clone(), modified: now_str, ..NoteMeta::default() };
     ensure_dir();
     write_file(&id, &meta, "", true)?;
+    let _ = app.emit("note-links-changed", &id);
     Ok(id)
 }
 
@@ -446,6 +485,7 @@ fn delete_note(app: AppHandle, id: String) -> Result<(), String> {
     }
     let _lock = NOTE_IO.lock().map_err(|_| "暂时不能删除")?;
     fs::remove_file(note_path(&id)).map_err(|e| e.to_string())?;
+    let _ = app.emit("note-links-changed", &id);
     // 同步清理置顶记录，避免孤儿数据累积
     let mut pins = load_pins();
     if pins.remove(&id).is_some() {
@@ -465,16 +505,22 @@ async fn open_note_window(app: AppHandle, id: String) -> Result<(), String> {
     if UPDATING.load(Ordering::SeqCst) {
         return Err("正在更新，请稍后再打开便笺".into());
     }
+    if id.is_empty() || id.contains(['/', '\\', ':']) || id == "." || id == ".." {
+        return Err("便笺标识无效".into());
+    }
     let label = format!("note-{}", id);
     if let Some(win) = app.get_webview_window(&label) {
-        win.show().ok();
-        win.set_focus().ok();
+        if win.is_minimized().unwrap_or(false) {
+            win.unminimize().map_err(|e| e.to_string())?;
+        }
+        win.show().map_err(|e| e.to_string())?;
+        win.set_focus().map_err(|e| e.to_string())?;
         return Ok(());
     }
     let (meta, _) = read_existing(&note_path(&id))?;
 
     WebviewWindowBuilder::new(&app, &label, WebviewUrl::App("/".into()))
-        .title(if cfg!(debug_assertions) { "乔巴便笺 DEV 2 · 编辑" } else { "便签" })
+        .title(if cfg!(debug_assertions) { "乔巴便笺 DEV 3 · 编辑" } else { "便签" })
         .inner_size(meta.width.max(200.0), meta.height.max(150.0))
         .position(meta.x, meta.y)
         .decorations(false)
@@ -545,7 +591,7 @@ mod tests {
     #[test]
     #[cfg(debug_assertions)]
     fn dev_is_isolated() {
-        assert!(notes_dir().ends_with("QiaobaNotes-DEV2/StickyNotesData"));
+        assert!(notes_dir().ends_with("QiaobaNotes-DEV3/StickyNotesData"));
         assert_ne!(notes_dir(), dirs::home_dir().unwrap().join("StickyNotesData"));
     }
 
@@ -610,6 +656,12 @@ mod tests {
         assert!(!meta.floating);
         assert_eq!(meta.title, "");
         assert_eq!(body, raw);
+    }
+
+    #[test]
+    fn display_only_reference_titles() {
+        assert_eq!(display_line("看[甲](qbnote:01_2)和[乙](qbnote:B-2)"), "看甲和乙");
+        assert_eq!(display_line("[网址](https://example.org)"), "[网址](https://example.org)");
     }
 
     #[test]

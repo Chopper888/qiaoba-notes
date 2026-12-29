@@ -1,8 +1,13 @@
 import TurndownService from 'turndown'
 import { marked } from 'marked'
+import { linkTarget, linkMarkdown } from './noteLinks'
 import { fixOrderedListStructure } from './fixOrderedListStructure'
 
 const td = new TurndownService({ headingStyle: 'atx', bulletListMarker: '-', codeBlockStyle: 'fenced' })
+td.addRule('noteReference', {
+  filter: node => node.nodeName === 'SPAN' && node.hasAttribute('data-qb-note'),
+  replacement: (_, node) => linkMarkdown(node.dataset.qbNote, node.textContent),
+})
 td.addRule('underline', {
   filter: ['u'],
   replacement: content => `<u>${content}</u>`,
@@ -52,6 +57,14 @@ export function fromMarkdown(md) {
   // marked 已按缩进解析嵌套。不可把后续同级无序列表强行移入有序列表。
   const root = document.createElement('div')
   root.innerHTML = fixOrderedListStructure(marked.parse(md))
+  for (const a of root.querySelectorAll('a[href]')) {
+    const id = linkTarget(a.getAttribute('href'))
+    if (!id) continue
+    const ref = document.createElement('span')
+    ref.dataset.qbNote = id
+    ref.textContent = a.textContent || '无标题'
+    a.replaceWith(ref)
+  }
   // 图片扩展使用块级节点，去掉 Markdown 生成的单图段落，避免反复重开时增行。
   for (const img of root.querySelectorAll('p > img:only-child')) {
     const p = img.parentElement

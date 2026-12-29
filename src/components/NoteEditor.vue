@@ -13,7 +13,11 @@ import { openUrl } from '@tauri-apps/plugin-opener'
 import { ContinuousOrderedList } from '../editor/continuousOrderedList.js'
 import { TabIndentList } from '../editor/tabIndentList.js'
 
-const props = defineProps({ initialContent: String })
+import NotePicker from './NotePicker.vue'
+import { useNoteLinks } from '../editor/useNoteLinks'
+const props = defineProps({ initialContent: String, noteId: String, saveSource: Function })
+const { extension, notes, backlinks, expanded, ready, busy, dialog, menu, message, error: linkError,
+  open: openNote, showPicker, handleTextInput, checkInput, cancel, choose, unlink } = useNoteLinks(props, () => editor.value)
 const emit = defineEmits(['change'])
 
 // ── 自定义 Mark：任务状态标记 ────────────────────────────────────────────────
@@ -419,6 +423,12 @@ function handleDrop(view, event) {
 }
 
 function handlePaste(view, event) {
+  const pasted = event.clipboardData?.getData('text/plain')
+  const { from, to } = view.state.selection
+  if (pasted === '[[' && handleTextInput(view, from, to, pasted)) {
+    event.preventDefault()
+    return true
+  }
   const items = event.clipboardData?.items
   if (!items) return false
   const files = []
@@ -442,6 +452,7 @@ const editor = useEditor({
     Image.configure({ inline: false }),
     Link.configure({ openOnClick: false }),
     Placeholder.configure({ placeholder: '开始记录...\n\n# 标题   - 列表   1. 有序列表' }),
+    extension,
     StatusMark,
     TabIndentList,
     ContinuousOrderedList,
@@ -449,6 +460,12 @@ const editor = useEditor({
   ],
   content: '',
   editorProps: {
+    handleTextInput,
+    handleDOMEvents: {
+      input: checkInput,
+      compositionend: checkInput,
+      keyup: (view, event) => event.code === 'BracketLeft' ? checkInput(view) : false,
+    },
     handleDrop,
     handlePaste,
   },
@@ -505,7 +522,10 @@ function clearStatus() {
 // ── 链接点击 → 默认浏览器 ────────────────────────────────────────────────────
 function handleEditorClick(e) {
   const a = e.target.closest('a')
-  if (a?.href) { e.preventDefault(); openUrl(a.href) }
+  if (a?.href) {
+    e.preventDefault()
+    if (a.protocol !== 'qbnote:') openUrl(a.href)
+  }
 }
 
 // ── 工具栏 ───────────────────────────────────────────────────────────────────
@@ -580,6 +600,12 @@ onBeforeUnmount(() => { scrollEl?.removeEventListener('scroll', updateDragZones)
       <div class="tool-sep"></div>
       <button class="tool-btn" :class="{ active: editor?.isActive('link') }"
         @mousedown.prevent="insertLink" title="插入链接">🔗</button>
+      <button type="button" class="tool-btn link-note" @mousedown.prevent @click="showPicker()"
+        title="关联便笺（输入 [[ 快速搜索）" aria-label="关联便笺">
+        <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M10 3H3v14h12v-6M12 3h5v5M17 3l-8 8M6 14h5" />
+        </svg>
+      </button>
       <button class="tool-btn" @mousedown.prevent="insertImage" title="插入图片">🖼</button>
     </div>
 
@@ -609,6 +635,30 @@ onBeforeUnmount(() => { scrollEl?.removeEventListener('scroll', updateDragZones)
     </div>
 
     <EditorContent :editor="editor" class="editor-content" @click="handleEditorClick" />
+
+    <div v-if="backlinks.length" class="ref-panel">
+      <button type="button" class="ref-toggle" @click="expanded = !expanded" :aria-expanded="expanded">
+        <span>↩　被 {{ backlinks.length }} 条便笺引用</span>
+        <span>{{ expanded ? '收起 ︾' : '查看 ︽' }}</span>
+      </button>
+      <div v-if="expanded" class="ref-items">
+        <button v-for="note in backlinks" :key="note.id" :title="note.title" @click="openNote(note.id)">
+          ↗　{{ note.title }}
+        </button>
+      </div>
+    </div>
+
+    <div v-if="message" role="status" class="link-notice">{{ message }}</div>
+    <div v-if="menu" class="ref-shade" @mousedown.self="menu = null" @contextmenu.prevent.self="menu = null">
+      <div class="ref-menu" :style="{ left: menu.left + 'px', top: menu.top + 'px' }">
+        <button @click="openNote(menu.node.attrs.id)">打开便笺</button>
+        <button @click="showPicker(menu)">更换关联</button>
+        <button @click="unlink" title="保留标题文字">取消关联</button>
+      </div>
+    </div>
+    <NotePicker v-if="dialog" :notes="notes" :note-id="props.noteId" :initial="dialog.query"
+      :replacing="!!dialog.node" :ready="ready" :busy="busy" :error="linkError"
+      @cancel="cancel" @choose="choose" />
 
     <!-- H1 模块拖拽排序 overlays（在 contenteditable 外，不干扰编辑） -->
     <div class="drag-overlay-layer" aria-hidden="true">
