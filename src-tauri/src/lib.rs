@@ -189,6 +189,17 @@ fn fallback_title(body: &str) -> String {
     if title.is_empty() { "无标题".to_string() } else { title }
 }
 
+fn note_title(title: &str, body: &str) -> String {
+    match title.trim() {
+        "" => fallback_title(body),
+        name => name.to_string(),
+    }
+}
+
+fn window_title(title: &str, body: &str) -> String {
+    note_title(title, body).replace("\r\n", " ").replace(['\r', '\n'], " ")
+}
+
 fn note_preview(body: &str) -> String {
     body
         .lines()
@@ -341,11 +352,7 @@ fn list_notes(references_for: Option<String>) -> Vec<NoteListItem> {
                 }
             };
             let (meta, body) = parse_file(&raw);
-            let title = if meta.title.is_empty() {
-                fallback_title(&body)
-            } else {
-                meta.title.clone()
-            };
+            let title = note_title(&meta.title, &body);
             let preview = note_preview(&body);
             let pin_time = pins.get(&id).cloned().unwrap_or_default();
             let is_pinned = !pin_time.is_empty();
@@ -457,6 +464,9 @@ fn save_note(
     let meta = NoteMeta { title, created, modified, x, y, width, height, floating };
     write_file(&id, &meta, &content, false)?;
     drop(_lock);
+    if let Some(win) = app.get_webview_window(&format!("note-{id}")) {
+        let _ = win.set_title(&window_title(&meta.title, &content));
+    }
     if links_changed || old_title != meta.title {
         let _ = app.emit("note-links-changed", &id);
     }
@@ -521,10 +531,10 @@ async fn open_note_window(app: AppHandle, id: String) -> Result<(), String> {
         win.set_focus().map_err(|e| e.to_string())?;
         return Ok(());
     }
-    let (meta, _) = read_existing(&note_path(&id))?;
+    let (meta, body) = read_existing(&note_path(&id))?;
 
     WebviewWindowBuilder::new(&app, &label, WebviewUrl::App("/".into()))
-        .title(if cfg!(debug_assertions) { "乔巴便笺 DEV 3 · 编辑" } else { "便签" })
+        .title(window_title(&meta.title, &body))
         .inner_size(meta.width.max(200.0), meta.height.max(150.0))
         .position(meta.x, meta.y)
         .decorations(false)
@@ -673,6 +683,38 @@ mod tests {
     fn fallback_title_cleans_remark() {
         assert_eq!(fallback_title(r#"# <span data-status="remark">看[甲](qbnote:01)</span>"#), "看甲");
         assert_eq!(fallback_title(r#"<span data-status="remark"></span>"#), "无标题");
+    }
+
+    fn assert_window_title(title: &str, body: &str, expected: &str) {
+        assert_eq!(window_title(title, body), expected);
+    }
+
+    #[test]
+    fn window_title_prefers_trimmed_name() {
+        assert_window_title("  乔巴便笺-优化方案  ", "正文", "乔巴便笺-优化方案");
+    }
+
+    #[test]
+    fn window_title_cleans_first_line() {
+        let body = "# <span data-status=\"remark\">看[甲](qbnote:01)</span>\n第二行";
+        assert_window_title("", body, "看甲");
+    }
+
+    #[test]
+    fn window_title_ignores_whitespace_name() {
+        assert_window_title(" \t ", "第一行\n第二行", "第一行");
+    }
+
+    #[test]
+    fn window_title_for_empty_note() {
+        assert_window_title("", "", "无标题");
+        assert_window_title("  ", " \t ", "无标题");
+    }
+
+    #[test]
+    fn window_title_replaces_line_breaks() {
+        assert_window_title("\r甲\r\n乙\n丙\r丁\n", "", "甲 乙 丙 丁");
+        assert_window_title("", "甲\r乙", "甲 乙");
     }
 
     #[test]
