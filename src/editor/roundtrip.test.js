@@ -2,6 +2,8 @@ import { describe, expect, it, afterEach, vi } from 'vitest'
 import { editorExtensions } from './editorExtensions'
 import { Editor } from '@tiptap/core'
 import { toMarkdown, fromMarkdown } from './markdown'
+import { createOverviewSession } from './todoOverview'
+import { reorderSections } from './sectionReorder'
 
 let ed
 const make = html => {
@@ -62,6 +64,35 @@ describe('编辑、保存、重开', () => {
     key('Enter');key('Enter')
     expect(ed.state.selection.$from.depth).toBe(1)
     reload()
+  })
+})
+describe('标准 Markdown 空一级标题', () => {
+  it.each([
+    ['<h1></h1>', '#'],
+    ['<h1></h1><h1>乙</h1>', '#\n\n# 乙'],
+    ['<p>甲</p><h1></h1><p>乙</p>', '甲\n\n#\n\n乙'],
+    ['<p>甲</p><h1></h1>', '甲\n\n#'],
+    ['<h1></h1>'.repeat(3), '#\n\n#\n\n#'],
+    ['<h1>甲</h1><p></p><h1></h1><p>乙</p>', '# 甲\n\n<span data-qb-empty="1"></span>\n\n#\n\n乙'],
+  ])('%s 保留空标题和段落边界', (html, md) => {
+    make(html)
+    expect(toMarkdown(ed.getHTML())).toBe(md)
+    reload()
+  })
+  it('空白标题也使用独占一行的 #', () => {
+    expect(toMarkdown('<h1>  </h1><p>正文</p>')).toBe('#\n\n正文')
+  })
+  it('拖动空标题连同正文，两次重开后章节和空行不漂移', () => {
+    make('<h1>甲</h1><p>甲文</p><h1></h1><p>乙文</p><h1>丙</h1><p>丙文</p>')
+    const session = createOverviewSession()
+    const model = session.read(ed.state.doc)
+    expect(reorderSections(ed, model, model.sections[2].id, 0, false)).toBe(true)
+    for (let i = 0; i < 2; i++) {
+      reload()
+      expect(toMarkdown(ed.getHTML())).toBe('#\n\n乙文\n\n# 甲\n\n甲文\n\n# 丙\n\n丙文')
+      const section = session.read(ed.state.doc).sections[1]
+      expect(section.nodes.map(n => n.textContent)).toEqual(['', '乙文'])
+    }
   })
 })
 describe('Tab', () => {

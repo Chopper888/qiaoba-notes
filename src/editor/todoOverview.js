@@ -2,6 +2,31 @@ import { Mapping } from '@tiptap/pm/transform'
 import { splitSections, moveToSlot } from './sectionReorder'
 import { statusRuns } from './statusMark'
 
+// 只派生展示结果，保留会话中的组对象、项目顺序和标识。
+export function overviewDisplay(model, progressMode) {
+  if (!model) return null
+  if (!model.hasH1) {
+    return progressMode ? { sections: [], emptyText: '暂无一级标题（#）' } : null
+  }
+  const sections = progressMode
+    ? model.sections.filter(s => !s.implicit || s.items.length > 0)
+    : model.visible
+  return { sections, emptyText: sections.length ? '' : '当前没有待处理事项 ✓' }
+}
+
+export function pruneCollapsed(collapsed, sections) {
+  const kept = new Set()
+  for (const s of sections) {
+    if (s.items.length > 0 && collapsed.has(s.id)) kept.add(s.id)
+  }
+  return kept
+}
+
+export function sectionAction(section) {
+  if (section.items.length > 0) return 'toggle'
+  return section.implicit ? null : 'jump'
+}
+
 function scanSection(section, identify) {
   const entries = []
   function visit(node, pos, ancestors) {

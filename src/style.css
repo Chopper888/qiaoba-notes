@@ -357,6 +357,40 @@ html, body, #app {
   margin: 0 3px;
 }
 
+.mode-toggle {
+  margin-left: auto;
+  flex: none;
+  width: 54px;
+  height: 24px;
+  display: grid;
+  place-items: center;
+  border-radius: 12px;
+  border: 1px solid #ddcc86;
+  background: #fffce5;
+  color: #695e36;
+  font-size: 12px;
+  cursor: pointer;
+}
+.mode-toggle[aria-pressed="true"] {
+  border-color: #0f766e;
+  background: #0f766e;
+  color: white;
+}
+.mode-toggle:hover { filter: brightness(0.95); }
+.mode-toggle svg { display: none; }
+
+/* 200px 窗口下保留七个工具和独立的模式按钮。 */
+@media (max-width: 295px) {
+  .mode-toggle { width: 26px; }
+  .mode-toggle span { display: none; }
+  .mode-toggle svg { display: block; }
+}
+@media (max-width: 265px) {
+  .toolbar { padding-inline: 3px; gap: 0; }
+  .tool-sep { display: none; }
+  .tool-btn { min-width: 0; }
+}
+
 .editor-content {
   flex: 1;
   overflow-y: auto;

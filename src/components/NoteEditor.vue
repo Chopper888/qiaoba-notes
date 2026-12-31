@@ -1,23 +1,24 @@
 <script setup>
-import { onMounted, onBeforeUnmount, nextTick, ref, shallowRef, triggerRef } from 'vue'
+import { computed, onMounted, onBeforeUnmount, nextTick, ref, shallowRef, triggerRef, watch } from 'vue'
 import { useEditor, EditorContent } from '@tiptap/vue-3'
 import Placeholder from '@tiptap/extension-placeholder'
 import { Extension } from '@tiptap/core'
 import { TextSelection, AllSelection } from '@tiptap/pm/state'
+import { Decoration, DecorationSet } from '@tiptap/pm/view'
 import { editorExtensions } from '../editor/editorExtensions'
 import { fromMarkdown, toMarkdown } from '../editor/markdown.js'
 import { openUrl } from '@tauri-apps/plugin-opener'
 
-import { createOverviewSession } from '../editor/todoOverview'
+import { createOverviewSession, overviewDisplay, pruneCollapsed, sectionAction } from '../editor/todoOverview'
 import { allH1Sections, reorderSections } from '../editor/sectionReorder'
 import { dropSlot, startDrag } from '../editor/overviewDrag'
 import { bubblePosition } from '../editor/bubblePosition'
 import NotePicker from './NotePicker.vue'
 import { useNoteLinks } from '../editor/useNoteLinks'
-const props = defineProps({ initialContent: String, noteId: String, saveSource: Function })
+const props = defineProps({ initialContent: String, noteId: String, saveSource: Function, progressMode: Boolean })
 const { extension, notes, backlinks, expanded, ready, busy, dialog, menu, message, error: linkError,
   open: openNote, showPicker, handleTextInput, checkInput, cancel, choose, unlink } = useNoteLinks(props, () => editor.value)
-const emit = defineEmits(['change'])
+const emit = defineEmits(['change', 'toggle-progress-mode'])
 
 // ── Ctrl+A 渐进式全选（仿飞书） ──────────────────────────────────────────────
 // 第一次：选中光标所在块（当前行/列表项的文字范围）
@@ -52,23 +53,64 @@ const ProgressiveSelectAll = Extension.create({
 // 总览的节点对象只供当前窗口使用，不交给 Vue 深度代理。
 const session = createOverviewSession()
 const overview = shallowRef(null)
-const expandedSections = ref(new Set())
+const display = computed(() => overviewDisplay(overview.value, props.progressMode))
+const overviewPanel = ref(null)
+const collapsedSections = ref(new Set())
 const icons = { ing: '🟢', todo: '🟡', done: '✅', remark: '💬' }
 const insertion = ref(null)
 let cancelDrag
 let scrollEl
 let resizeObserver
 
-function toggleSection(id) {
-  const open = expandedSections.value
-  if (open.has(id)) open.delete(id)
-  else open.add(id)
+watch(() => props.progressMode, async () => {
+  cancelDrag?.()
+  await nextTick()
+  if (overviewPanel.value) overviewPanel.value.scrollTop = 0
+  updateDragZones()
+})
+
+function isExpanded(sec) {
+  return sec.items.length > 0 && !collapsedSections.value.has(sec.id)
+}
+
+function clickSection(sec) {
+  const action = sectionAction(sec)
+  if (action === 'jump') return jumpToSection(sec)
+  if (action !== 'toggle') return
+  const collapsed = collapsedSections.value
+  if (collapsed.has(sec.id)) collapsed.delete(sec.id)
+  else collapsed.add(sec.id)
   nextTick(updateDragZones)
+}
+
+let headingHighlight = null
+let highlightTimer
+
+function jumpToSection(sec) {
+  const view = editor.value?.view
+  if (!view || overview.value?.doc !== view.state.doc || !scrollEl) return
+  const heading = view.nodeDOM(sec.from)
+  if (heading?.nodeName !== 'H1') return
+
+  // ProseMirror 会还原直接写入 H1 的 class。用节点装饰刷新视图，不派发编辑事务。
+  const { doc } = view.state
+  function clear() {
+    headingHighlight = null
+    if (!view.isDestroyed && view.state.doc === doc) view.updateState(view.state)
+  }
+  clearTimeout(highlightTimer)
+  if (headingHighlight) clear()
+  // 读布局分开两次样式变化，连续点击同一标题也能重新播放动画。
+  scrollToElement(heading)
+  const decoration = Decoration.node(sec.from, sec.from + sec.nodes[0].nodeSize, { class: 'todo-jump-highlight' })
+  headingHighlight = { doc, decorations: DecorationSet.create(doc, [decoration]) }
+  view.updateState(view.state)
+  highlightTimer = setTimeout(clear, 1200)
 }
 
 function jumpToItem(item) {
   const view = editor.value?.view
-  if (!view || overview.value.doc !== view.state.doc || !scrollEl) return
+  if (!view || overview.value?.doc !== view.state.doc || !scrollEl) return
   const spans = new Set()
   view.state.doc.nodesBetween(item.from, item.to, (node, pos) => {
     if (!node.isInline) return
@@ -78,21 +120,26 @@ function jumpToItem(item) {
   })
   const first = spans.values().next().value
   if (!first) return
-  const rect = first.getBoundingClientRect()
-  const container = scrollEl.getBoundingClientRect()
-  scrollEl.scrollTo({
-    top: scrollEl.scrollTop + rect.top - container.top - (container.height - rect.height) / 2,
-    behavior: 'smooth',
-  })
+  scrollToElement(first)
   for (const span of spans) {
     span.classList.add('todo-jump-highlight')
     setTimeout(() => span.classList.remove('todo-jump-highlight'), 1200)
   }
 }
 
+function scrollToElement(element) {
+  const rect = element.getBoundingClientRect()
+  const container = scrollEl.getBoundingClientRect()
+  scrollEl.scrollTo({
+    top: scrollEl.scrollTop + rect.top - container.top - (container.height - rect.height) / 2,
+    behavior: 'smooth',
+  })
+}
+
 function dragOverview(e, section, item) {
   if (!item && section.implicit) return
   const model = overview.value
+  const mode = props.progressMode
   const panel = e.currentTarget.closest('.todo-overview')
   const container = item ? e.currentTarget.closest('.todo-items') : panel
   const rows = Array.from(container.querySelectorAll(item ? '.todo-row' : '.todo-section.movable'))
@@ -101,6 +148,7 @@ function dragOverview(e, section, item) {
   let slot = -1
   cancelDrag?.()
   cancelDrag = startDrag(e, {
+    scrollPanel: panel,
     preview({ clientX, clientY }) {
       const bounds = container.getBoundingClientRect()
       const clip = panel.getBoundingClientRect()
@@ -116,11 +164,11 @@ function dragOverview(e, section, item) {
       }
     },
     finish() {
-      if (!insertion.value || overview.value !== model) return
+      if (!insertion.value || overview.value !== model || props.progressMode !== mode) return
       if (item) {
         if (session.moveItem(section, item.id, slot)) triggerRef(overview)
       } else {
-        reorderSections(editor.value, model, section.id, slot)
+        reorderSections(editor.value, model, section.id, slot, !mode)
       }
     },
     reset() { insertion.value = null; cancelDrag = null },
@@ -165,6 +213,7 @@ function updateDragZones() {
 
 function startSectionDrag(e, from) {
   const model = overview.value
+  const mode = props.progressMode
   const sections = allH1Sections(model.sections)
   const section = sections[from]
   if (!section) return
@@ -191,6 +240,7 @@ function startSectionDrag(e, from) {
         : Math.min(bounds.bottom, rows[slot]?.top ?? bounds.bottom) - top + 'px'
     },
     finish() {
+      if (overview.value !== model || props.progressMode !== mode) return
       if (insertTop.value) reorderSections(editor.value, model, section.id, slot, false)
     },
     reset() {
@@ -348,6 +398,7 @@ const editor = useEditor({
   ],
   content: '',
   editorProps: {
+    decorations: state => headingHighlight?.doc === state.doc ? headingHighlight.decorations : null,
     handleTextInput,
     handleDOMEvents: {
       input: checkInput,
@@ -362,6 +413,7 @@ const editor = useEditor({
     if (!transactions.some(tr => tr.docChanged)) return
     cancelDrag?.()
     overview.value = session.read(editor.state.doc, transactions)
+    collapsedSections.value = pruneCollapsed(collapsedSections.value, overview.value.sections)
     nextTick(updateDragZones)
   },
   onUpdate({ editor }) {
@@ -443,6 +495,7 @@ function insertImage() {
 
 onBeforeUnmount(() => {
   cancelDrag?.()
+  clearTimeout(highlightTimer)
   resizeObserver?.disconnect()
   scrollEl?.removeEventListener('scroll', updateDragZones)
   h1HoverCleanups.forEach(fn => fn())
@@ -511,21 +564,31 @@ onBeforeUnmount(() => {
         </svg>
       </button>
       <button class="tool-btn" @mousedown.prevent="insertImage" title="插入图片">🖼</button>
+      <button type="button" class="mode-toggle" aria-label="进度表模式"
+        :aria-pressed="props.progressMode"
+        :title="props.progressMode ? '切换到普通模式，只显示有待办或备注的章节' : '切换到进度表模式，显示全部一级标题'"
+        @mousedown.prevent @click="emit('toggle-progress-mode')">
+        <span>{{ props.progressMode ? '进度表' : '普通' }}</span>
+        <svg aria-hidden="true" width="15" height="15" viewBox="0 0 16 16" fill="none"
+          stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+          <path v-if="props.progressMode" d="M1.5 4 3 5.5 5.5 2.5M1.5 11 3 12.5 5.5 9.5M8 4h6M8 11h6"/>
+          <path v-else d="M2 3h12M2 8h12M2 13h8"/>
+        </svg>
+      </button>
     </div>
 
-    <!-- 未完成事项总览：仅在文档含 H1 时渲染 -->
-    <div v-if="overview?.hasH1" class="todo-overview">
-      <template v-if="overview.visible.length">
-        <div v-for="sec in overview.visible" :key="sec.id" class="todo-section"
+    <div v-if="display" ref="overviewPanel" class="todo-overview">
+      <template v-if="display.sections.length">
+        <div v-for="sec in display.sections" :key="sec.id" class="todo-section"
           :class="[{ movable: !sec.implicit }, lineClass(sec.id)]" :data-id="sec.id">
           <div class="todo-section-header" @mousedown.left.prevent="dragOverview($event, sec)"
-            @click="toggleSection(sec.id)">
+            @click="clickSection(sec)">
             <span class="todo-section-title">{{ sec.title }}</span>
-            <span v-if="sec.pending" class="todo-badge">{{ sec.pending }}</span>
-            <span v-else class="remark-count">💬 {{ sec.remarks }}</span>
-            <span class="todo-chevron">{{ expandedSections.has(sec.id) ? '▲' : '▼' }}</span>
+            <span v-if="sec.pending > 0" class="todo-badge">{{ sec.pending }}</span>
+            <span v-else-if="sec.remarks > 0" class="remark-count">💬 {{ sec.remarks }}</span>
+            <span v-if="sec.items.length > 0" class="todo-chevron">{{ isExpanded(sec) ? '▲' : '▼' }}</span>
           </div>
-          <div v-if="expandedSections.has(sec.id)" class="todo-items">
+          <div v-if="isExpanded(sec)" class="todo-items">
             <div v-for="item in sec.items" :key="item.id" class="todo-row"
               :class="lineClass(item.id)" :data-id="item.id">
               <div class="todo-item" :class="{ resolved: item.type === 'done' }"
@@ -542,7 +605,7 @@ onBeforeUnmount(() => {
           </div>
         </div>
       </template>
-      <div v-else class="todo-empty">当前没有待处理事项 ✓</div>
+      <div v-else class="todo-empty">{{ display.emptyText }}</div>
     </div>
 
     <EditorContent :editor="editor" class="editor-content" @click="handleEditorClick" />

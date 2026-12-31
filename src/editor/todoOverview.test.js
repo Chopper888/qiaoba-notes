@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { Editor } from '@tiptap/core'
 import { editorExtensions } from './editorExtensions'
 import { fromMarkdown, toMarkdown } from './markdown'
-import { createOverviewSession } from './todoOverview'
+import { createOverviewSession, overviewDisplay, pruneCollapsed, sectionAction } from './todoOverview'
 import { reorderSections, movableSections } from './sectionReorder'
 
 const mark = (text, type = 'todo') => '<span data-status="' + type + '">' + text + '</span>'
@@ -24,6 +24,83 @@ function load(html) {
   ed.chain().setContent(html, { emitUpdate: false }).setMeta('addToHistory', false).run()
 }
 afterEach(() => ed?.destroy())
+
+it.each(['<p></p>', task('待办'), '<h2>二级</h2><h3>三级</h3>', '<blockquote><h1>内嵌</h1></blockquote>' + task('待办')])(
+  '无顶层 H1，普通隐藏，进度表优先提示缺少标题 %s', html => {
+    load(html)
+    expect(overviewDisplay(model, false)).toBeNull()
+    expect(overviewDisplay(model, true)).toEqual({ sections: [], emptyText: '暂无一级标题（#）' })
+  })
+
+it('全部无子项时普通显示空态，进度表列出正文、已解决、无正文、空标题', () => {
+  load('<p>前言</p>' + chapter('正文', '<p>内容</p>') + chapter('完成', task('已办', 'done')) +
+    chapter('空章', '') + chapter('', ''))
+  expect(overviewDisplay(model, false)).toEqual({ sections: [], emptyText: '当前没有待处理事项 ✓' })
+  const { sections } = overviewDisplay(model, true)
+  expect(sections.map(s => s.title)).toEqual(['正文', '完成', '空章', '未命名章节'])
+  expect(sectionAction(model.sections[0])).toBeNull()
+  for (const s of sections) {
+    expect(sectionAction(s)).toBe('jump')
+    expect(s).toMatchObject({ pending: 0, remarks: 0, items: [] })
+  }
+})
+
+it('同名组按身份显示，隐式未分组有子项才出现，备注也可折叠', () => {
+  load(task('前') + chapter('未分组', task('真')) + chapter('重复', '') + chapter('重复', task('记', 'remark')))
+  const [pre, real, blank, memo] = model.sections
+  expect(pre.id).toBe(0)
+  expect(new Set(model.sections.map(s => s.id)).size).toBe(4)
+  expect(overviewDisplay(model, false).sections).toEqual([pre, real, memo])
+  expect(overviewDisplay(model, true).sections).toEqual([pre, real, blank, memo])
+  expect(model.sections.map(sectionAction)).toEqual(['toggle', 'toggle', 'jump', 'toggle'])
+})
+
+it('空组裁剪折叠态，恢复任务自动展开，删除标题也移除折叠记录', () => {
+  load(task('前') + chapter('甲', task('一')) + chapter('乙', task('二')))
+  const [pre, a, b] = model.sections
+  const collapsed = new Set([pre.id, a.id, b.id])
+  const { from, to } = a.items[0]
+  ed.chain().setTextSelection({ from, to }).setMark('status', { type: 'done' }).run()
+  const kept = pruneCollapsed(collapsed, model.sections)
+  expect(kept).toEqual(new Set([0, b.id]))
+  expect(collapsed.size).toBe(3)
+  ed.commands.undo()
+  expect(model.visible[1].id).toBe(a.id)
+  expect(pruneCollapsed(kept, model.sections).has(a.id)).toBe(false)
+  ed.view.dispatch(ed.state.tr.delete(b.from, b.from + b.nodes[0].nodeSize))
+  expect(pruneCollapsed(kept, model.sections)).toEqual(new Set([0]))
+})
+
+it('切换模式保留会话内排序和有效折叠记录，不触发正文编辑', () => {
+  load(task('前') + chapter('甲', task('一') + task('二')) + chapter('', ''))
+  const [pre, a] = model.visible
+  session.moveItem(a, a.items[1].id, 0)
+  const collapsed = new Set([pre.id, a.id])
+  for (const mode of [false, true, false]) {
+    const { sections } = overviewDisplay(model, mode)
+    expect(texts(sections[1].items)).toEqual(['二', '一'])
+    expect(pruneCollapsed(collapsed, sections)).toEqual(collapsed)
+  }
+  expect(update).not.toHaveBeenCalled()
+  expect(ed.commands.undo()).toBe(false)
+})
+
+it.each([
+  [false, 2, ['未分组', '乙', '未命名章节', '甲']],
+  [true, 3, ['未分组', '未命名章节', '乙', '甲']],
+])('进度表=%s 总览按展示槽位重排，前言固定，单步撤销', (mode, slot, expected) => {
+  load(task('前') + chapter('甲', task('一')) + chapter('', '<p>正文</p>') + chapter('乙', task('二')))
+  const before = ed.getJSON()
+  const [pre, a] = overviewDisplay(model, mode).sections
+  expect(reorderSections(ed, model, pre.id, slot, !mode)).toBe(false)
+  expect(reorderSections(ed, model, a.id, slot, !mode)).toBe(true)
+  expect(model.sections.map(s => s.title)).toEqual(expected)
+  expect(model.sections.find(s => s.title === '未命名章节').nodes[1].textContent).toBe('正文')
+  expect(update).toHaveBeenCalledOnce()
+  expect(ed.commands.undo()).toBe(true)
+  expect(ed.getJSON()).toEqual(before)
+  expect(ed.commands.undo()).toBe(false)
+})
 
 it('无一级标题时不显示面板，嵌套标题不分区', () => {
   load('<blockquote><h1>内嵌</h1></blockquote><h2>次级</h2>' + task('甲'))

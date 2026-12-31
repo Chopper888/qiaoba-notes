@@ -49,6 +49,7 @@ struct NoteMeta {
     width: f64,
     height: f64,
     floating: bool,
+    progress_mode: bool,
 }
 
 impl Default for NoteMeta {
@@ -62,6 +63,7 @@ impl Default for NoteMeta {
             width: 320.0,
             height: 420.0,
             floating: false,
+            progress_mode: false,
         }
     }
 }
@@ -291,6 +293,7 @@ fn parse_file(raw: &str) -> (NoteMeta, String) {
                 "width" => meta.width = val.parse().unwrap_or(320.0),
                 "height" => meta.height = val.parse().unwrap_or(420.0),
                 "floating" => meta.floating = val == "true",
+                "progress_mode" => meta.progress_mode = val == "true",
                 // 向后兼容：旧版本用 pinned 表示"便签窗口悬浮置顶"
                 "pinned" => meta.floating = val == "true",
                 _ => {}
@@ -302,10 +305,10 @@ fn parse_file(raw: &str) -> (NoteMeta, String) {
     (meta, body.to_string())
 }
 
-fn write_file(id: &str, meta: &NoteMeta, body: &str, new_file: bool) -> Result<(), String> {
-    ensure_dir();
-    let content = format!(
-        "---\ntitle: {}\ncreated: {}\nmodified: {}\nx: {}\ny: {}\nwidth: {}\nheight: {}\nfloating: {}\n---\n{}",
+fn format_file(meta: &NoteMeta, body: &str) -> String {
+    let mode = if meta.progress_mode { "progress_mode: true\n" } else { "" };
+    format!(
+        "---\ntitle: {}\ncreated: {}\nmodified: {}\nx: {}\ny: {}\nwidth: {}\nheight: {}\nfloating: {}\n{mode}---\n{}",
         meta.title,
         meta.created,
         meta.modified,
@@ -315,7 +318,12 @@ fn write_file(id: &str, meta: &NoteMeta, body: &str, new_file: bool) -> Result<(
         meta.height,
         meta.floating,
         body
-    );
+    )
+}
+
+fn write_file(id: &str, meta: &NoteMeta, body: &str, new_file: bool) -> Result<(), String> {
+    ensure_dir();
+    let content = format_file(meta, body);
     store_note(&note_path(id), &content, new_file).map_err(|e| e.to_string())
 }
 
@@ -423,6 +431,26 @@ fn read_note(id: String) -> Result<serde_json::Value, String> {
     Ok(serde_json::json!({ "meta": meta, "content": body }))
 }
 
+// 窗口状态和总览模式不参与编辑时间判定。
+fn prepare_save(old: NoteMeta, body: &str, mut next: NoteMeta, content: &str, now: String) -> NoteMeta {
+    let edited = content != body || (!next.title.is_empty() && next.title != old.title);
+    if !edited {
+        next.title = old.title;
+    } else if next.title.is_empty() {
+        next.title = content
+            .lines()
+            .map(display_line)
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or_default()
+            .trim_start_matches(['#', ' '])
+            .trim()
+            .to_string();
+    }
+    next.created = if old.created.is_empty() { now.clone() } else { old.created };
+    next.modified = if edited { now } else { old.modified };
+    next
+}
+
 #[tauri::command]
 fn save_note(
     app: AppHandle,
@@ -435,6 +463,7 @@ fn save_note(
     width: f64,
     height: f64,
     floating: bool,
+    progress_mode: bool,
 ) -> Result<(), String> {
     let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let _lock = NOTE_IO.lock().map_err(|_| "保存锁不可用")?;
@@ -442,26 +471,12 @@ fn save_note(
     if body != original {
         return Err("原便笺已被其他窗口修改，已保留当前编辑内容，请先复制留存。".into());
     }
-    let edited = content != body || (!title.is_empty() && title != old.title);
     let links_changed = body != content && (body.contains("qbnote:") || content.contains("qbnote:"));
     let old_title = old.title.clone();
-    let title = if !edited {
-        old.title
-    } else if !title.is_empty() {
-        title
-    } else {
-        content
-            .lines()
-            .map(display_line)
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or_default()
-            .trim_start_matches(['#', ' '])
-            .trim()
-            .to_string()
+    let next = NoteMeta {
+        title, x, y, width, height, floating, progress_mode, ..NoteMeta::default()
     };
-    let created = if old.created.is_empty() { now.clone() } else { old.created };
-    let modified = if edited { now } else { old.modified };
-    let meta = NoteMeta { title, created, modified, x, y, width, height, floating };
+    let meta = prepare_save(old, &body, next, &content, now);
     write_file(&id, &meta, &content, false)?;
     drop(_lock);
     if let Some(win) = app.get_webview_window(&format!("note-{id}")) {
@@ -642,6 +657,78 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), "已保存");
     }
 
+
+    #[test]
+    fn progress_mode_defaults_off_for_legacy_or_missing_headers() {
+        for raw in ["---\ntitle: 旧便笺\n---\n正文", "progress_mode: true\n正文", "---\nprogress_mode: true\n"] {
+            assert!(!parse_file(raw).0.progress_mode);
+        }
+    }
+
+    #[test]
+    fn progress_mode_only_accepts_true_with_lf_or_crlf() {
+        for eol in ["\n", "\r\n"] {
+            for value in ["true", "false", "", "TRUE", "1", "yes", "true:"] {
+                let raw = format!("---{eol}progress_mode: {value}{eol}---{eol}正文");
+                let (meta, body) = parse_file(&raw);
+                assert_eq!(meta.progress_mode, value == "true");
+                assert_eq!(body, "正文");
+            }
+        }
+    }
+
+    #[test]
+    fn progress_mode_written_only_when_enabled() {
+        let mut meta = NoteMeta::default();
+        let plain = format_file(&meta, "正文");
+        assert!(!plain.contains("progress_mode"));
+        meta.progress_mode = true;
+        let enabled = format_file(&meta, "正文");
+        assert_eq!(enabled, plain.replace("floating: false\n", "floating: false\nprogress_mode: true\n"));
+        let (mut saved, body) = parse_file(&enabled);
+        assert!(saved.progress_mode);
+        saved.progress_mode = false;
+        assert_eq!(format_file(&saved, &body), plain);
+    }
+
+    #[test]
+    fn mode_and_window_changes_preserve_modified_and_body_bytes() {
+        let body = "\r\n#\r\n\r\n正文  \n\n---\n";
+        let mut old = NoteMeta {
+            title: "原题".into(), created: "创建".into(), modified: "原时间".into(),
+            ..NoteMeta::default()
+        };
+        for enabled in [true, false] {
+            let mut next = old.clone();
+            next.progress_mode = enabled;
+            if !enabled {
+                next.x += 10.0;
+                next.height += 20.0;
+                next.floating = true;
+            }
+            let saved = prepare_save(old, body, next, body, "新时间".into());
+            let (meta, reopened) = parse_file(&format_file(&saved, body));
+            assert_eq!(meta.progress_mode, enabled);
+            assert_eq!(meta.modified, "原时间");
+            assert_eq!(meta.created, "创建");
+            assert_eq!(reopened.as_bytes(), body.as_bytes());
+            old = meta;
+        }
+    }
+
+    #[test]
+    fn mode_with_content_or_title_edit_updates_modified() {
+        for (title, content) in [("原题", "新正文"), ("新题", "正文")] {
+            let old = NoteMeta {
+                title: "原题".into(), modified: "原时间".into(), ..NoteMeta::default()
+            };
+            let next = NoteMeta { title: title.into(), progress_mode: true, ..old.clone() };
+            let saved = prepare_save(old, "正文", next, content, "新时间".into());
+            assert_eq!(saved.modified, "新时间");
+            assert_eq!(saved.title, title);
+            assert!(saved.progress_mode);
+        }
+    }
 
     #[test]
     fn parse_file_reads_new_floating_field() {

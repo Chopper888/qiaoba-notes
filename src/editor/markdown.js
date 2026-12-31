@@ -3,7 +3,14 @@ import { marked } from 'marked'
 import { linkTarget, linkMarkdown } from './noteLinks'
 import { fixOrderedListStructure } from './fixOrderedListStructure'
 
-const td = new TurndownService({ headingStyle: 'atx', bulletListMarker: '-', codeBlockStyle: 'fenced' })
+const td = new TurndownService({
+  headingStyle: 'atx', bulletListMarker: '-', codeBlockStyle: 'fenced',
+  // 空节点先于普通规则处理。只给空一级标题保留标准 ATX 行。
+  blankReplacement(_, node) {
+    if (node.nodeName === 'H1') return '\n\n#\n\n'
+    return node.isBlock ? '\n\n' : ''
+  },
+})
 td.addRule('noteReference', {
   filter: node => node.nodeName === 'SPAN' && node.hasAttribute('data-qb-note'),
   replacement: (_, node) => linkMarkdown(node.dataset.qbNote, node.textContent),

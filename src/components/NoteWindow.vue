@@ -9,6 +9,7 @@ const appWindow = getCurrentWindow()
 const props = defineProps({ noteId: String })
 
 const isFloating = ref(false)
+const progressMode = ref(false)
 const initialContent = ref('')
 const isLoaded = ref(false)
 const noteTitle = ref('')
@@ -35,11 +36,12 @@ async function loadNote() {
     ])
     initialContent.value = data.content
     isFloating.value = data.meta.floating
+    progressMode.value = Boolean(data.meta.progress_mode)
     noteTitle.value = data.meta.title
     latestMd = data.content
     const snapshot = geometry => ({
       ...geometry, title: isTitleEditing.value ? titleBeforeEdit : noteTitle.value,
-      content: latestMd, floating: isFloating.value,
+      content: latestMd, floating: isFloating.value, progressMode: progressMode.value,
     })
     flush = createSaveQueue(
       snapshot(pos),
@@ -69,6 +71,11 @@ function onContentChange(md) {
   latestMd = md
   clearTimeout(saveTimer)
   saveTimer = setTimeout(saveNote, 500)
+}
+
+function toggleProgressMode() {
+  progressMode.value = !progressMode.value
+  saveNote()
 }
 
 async function toggleFloating() {
@@ -218,6 +225,8 @@ onBeforeUnmount(() => {
       :initial-content="initialContent"
       :note-id="props.noteId"
       :save-source="saveNote"
+      :progress-mode="progressMode"
+      @toggle-progress-mode="toggleProgressMode"
       @change="onContentChange"
     />
   </div>
